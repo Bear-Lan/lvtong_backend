@@ -169,8 +169,8 @@ class RadiationDetectionTest(unittest.TestCase):
                     self.assertEqual(self.service.status()['phase'], 'stopping')
                     self.assertTrue(self.closed()['bothSourcesOff'])
 
-    def test_inner_lock_delay_or_feedback_change_prevents_late_opening(self):
-        for kind in ('deadline', 'gate', 'feedback', 'booking'):
+    def test_feedback_change_during_inner_locks_prevents_opening(self):
+        for kind in ('gate', 'feedback', 'booking'):
             with self.subTest(kind=kind):
                 self.idle = True
                 self.setUpScenario()
@@ -178,8 +178,7 @@ class RadiationDetectionTest(unittest.TestCase):
                 def sender(*commands, **kwargs):
                     calls.append(commands)
                     if commands == ('xrayinlockdown=true',):
-                        if kind == 'deadline': self.now = 106
-                        elif kind == 'gate': self.plc = feedback(stickDownStatus=True)
+                        if kind == 'gate': self.plc = feedback(stickDownStatus=True)
                         elif kind == 'feedback': self.plc = feedback(fresh=False)
                         else: self.idle = False
                     return True
@@ -190,8 +189,8 @@ class RadiationDetectionTest(unittest.TestCase):
                 self.assertEqual(self.service.status()['phase'], 'stopping')
         self.idle = True
 
-    def test_dual_source_send_failure_or_delay_still_stops_both_sources(self):
-        for kind in ('failure', 'exception', 'deadline'):
+    def test_dual_source_send_failure_still_stops_both_sources(self):
+        for kind in ('failure', 'exception'):
             with self.subTest(kind=kind):
                 self.setUpScenario()
                 calls = []
@@ -200,7 +199,6 @@ class RadiationDetectionTest(unittest.TestCase):
                     if commands == ('xraysourceup=true', 'xraysourcedown=true'):
                         if kind == 'failure': return False
                         if kind == 'exception': raise OSError('partial source send')
-                        self.now = 106
                     return True
                 self.service._sender = sender
                 self.start()
@@ -208,6 +206,37 @@ class RadiationDetectionTest(unittest.TestCase):
                 self.assertEqual(calls[3:], [(command,) for command in radiation.STOP_COMMANDS])
                 self.assertEqual(self.service.status()['phase'], 'stopping')
                 self.assertTrue(self.service.status()['active'])
+
+    def test_sampling_starts_after_inner_locks_and_source_send_complete(self):
+        calls = []
+        def sender(*commands, **kwargs):
+            calls.append(commands)
+            if commands in radiation.START_GROUPS:
+                self.now += 3
+                self.service.record(99)
+                state = self.service.status()
+                self.assertEqual(state['phase'], 'starting')
+                self.assertIsNone(state['startedAt'])
+                self.assertEqual(state['elapsedSeconds'], 0)
+                self.assertEqual(state['samples'], [])
+            return True
+        self.service._sender = sender
+        self.start()
+        state = self.service.status()
+        self.assertEqual(state['startedAt'], 109000)
+        self.assertEqual(state['phase'], 'measuring')
+        self.now = 109.5
+        self.service.record(.05)
+        self.now = 114.9
+        self.service.tick()
+        self.assertEqual(self.service.status()['phase'], 'measuring')
+        self.now = 115
+        self.service.tick()
+        self.assertEqual(calls[3:], [(command,) for command in radiation.STOP_COMMANDS])
+        state = self.closed()
+        self.assertEqual(state['elapsedSeconds'], 6)
+        self.assertEqual(state['samples'], [{'time': .5, 'value': .05}])
+        self.assertEqual(state['result'], {'value': .05, 'level': 'normal'})
 
     def test_old_single_missing_or_offline_feedback_does_not_finish_and_retries_continue(self):
         self.measure()
@@ -242,20 +271,30 @@ class RadiationDetectionTest(unittest.TestCase):
         self.service = radiation.RadiationDetection(self.path, sender=self.sender, plc=lambda: self.plc,
             idle=lambda: self.idle, clock=lambda: self.now, wall=lambda: self.now, background=False)
 
-    def test_insufficient_data_never_reports_normal(self):
+    def test_normal_completion_judges_a_single_sample_at_any_time(self):
+        for elapsed, value, level in ((.1, 0, 'normal'), (3, 16, 'high'), (5.9, .05, 'normal')):
+            with self.subTest(elapsed=elapsed):
+                self.setUpScenario()
+                self.start()
+                self.now = 100 + elapsed
+                self.service.record(value)
+                self.now = 106
+                self.service.tick()
+                state = self.closed()
+                self.assertEqual(state['phase'], 'completed')
+                self.assertEqual(state['result'], {'value': value, 'level': level})
+                self.assertTrue(state['bothSourcesOff'])
+
+    def test_no_samples_keeps_result_unavailable(self):
         self.start()
-        self.now = 100.1
-        self.plc = feedback(100100, True, True)
-        self.service.tick()
-        self.service.record(0)
         self.now = 106
         self.service.tick()
         state = self.closed()
         self.assertEqual(state['phase'], 'failed')
         self.assertIsNone(state['result'])
-        self.assertTrue(state['bothSourcesOff'])
+        self.assertEqual(state['error'], '未收到辐射读数，无法判定结果')
 
-    def test_no_open_feedback_never_reports_normal_and_still_stops_at_six_seconds(self):
+    def test_normal_completion_judges_without_both_sources_on_feedback(self):
         self.start()
         self.now = 102.5
         self.service.record(0)
@@ -266,7 +305,25 @@ class RadiationDetectionTest(unittest.TestCase):
         self.now = 106
         self.service.tick()
         self.assertEqual([command for _, command in self.sent[-3:]], list(radiation.STOP_COMMANDS))
-        self.assertEqual(self.closed()['phase'], 'failed')
+        state = self.closed()
+        self.assertFalse(state['bothSourcesOn'])
+        self.assertEqual(state['phase'], 'completed')
+        self.assertEqual(state['result'], {'value': 0, 'level': 'normal'})
+
+    def test_measurement_journal_failure_after_opening_stops_both_sources(self):
+        save = self.service._save
+        saves = 0
+        def save_with_failure():
+            nonlocal saves
+            saves += 1
+            if saves == 2:
+                raise OSError('disk full after opening')
+            save()
+        with patch.object(self.service, '_save', side_effect=save_with_failure):
+            self.start()
+            self.assertEqual(self.service.status()['phase'], 'stopping')
+            self.assertEqual([command for _, command in self.sent[-3:]], list(radiation.STOP_COMMANDS))
+            self.assertEqual(self.closed()['phase'], 'cancelled')
 
     def test_duplicate_start_and_old_run_stop_cannot_restart_or_stop_new_run(self):
         run_id = self.start()
