@@ -9,7 +9,7 @@ import subprocess
 ROOT = Path(__file__).resolve().parent
 RUNTIME = ROOT / 'runtime'
 IMAGE = 'eclipse-mosquitto:2.0'
-SERIAL = '4e60d8b05bda'
+SERIAL = '76b760b0f207'
 
 
 def save_private(path, body):
@@ -31,7 +31,7 @@ def main():
         backend = {'mqttUsername': 'whds-pad', 'mqttPassword': secrets.token_urlsafe(32),
                    'rtcMode': 'external', 'tokenUrl': ''}
         device = {'host': '192.168.88.202', 'port': 1883, 'serialNumber': SERIAL,
-                  'username': 'whds-board-' + SERIAL, 'password': secrets.token_urlsafe(32)}
+                  'username': 'whds-device-' + SERIAL, 'password': '123456'}
         save_private(backend_file, backend)
         save_private(device_file, device)
     subprocess.run(['docker', 'image', 'inspect', IMAGE], check=True, stdout=subprocess.DEVNULL)
