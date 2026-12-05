@@ -1,5 +1,6 @@
 """检测系统内网资料入口。浏览器仅使用系统登录，不持有接收服务凭据。"""
 from flask import Blueprint, current_app, jsonify, request, send_file
+from app.devices.driver_intake_display import DisplayUnavailable, MANUAL_PROMPTS
 from app.extensions.auth import login_required
 from app.services.inspection_session import SessionConflict, broadcast
 
@@ -10,6 +11,33 @@ def service():
     return current_app.extensions['driver_intake']
 
 
+@intake_api.route('/voice-prompts', methods=['GET', 'POST'])
+@login_required
+def voice_prompts():
+    display = current_app.extensions.get('driver_intake_display')
+    if request.method == 'GET':
+        options = [{'id': step, 'text': display.prompts[step]} for step in MANUAL_PROMPTS] if display and display.url else []
+        return jsonify(code=0, message='success', data=options)
+    body = request.get_json(silent=True)
+    step = body.get('id') if isinstance(body, dict) else None
+    if not isinstance(body, dict) or set(body) not in ({'id'}, {'text'}):
+        return jsonify(code=400, message='请选择提示或输入播报文字', data=None), 400
+    if 'id' in body and (type(step) is not int or step not in MANUAL_PROMPTS):
+        return jsonify(code=400, message='请选择行驶证语音提示', data=None), 400
+    if not display or not display.url:
+        return jsonify(code=503, message='主板尚未配置', data=None), 503
+    try:
+        if 'text' in body:
+            display.play_text(body['text'])
+        else:
+            display.play_prompt(step)
+    except ValueError as exc:
+        return jsonify(code=400, message=str(exc), data=None), 400
+    except DisplayUnavailable as exc:
+        return jsonify(code=502, message=str(exc), data=None), 502
+    return jsonify(code=0, message='已发送语音提示', data=None)
+
+
 @intake_api.get('/candidates')
 @login_required
 def candidates():
@@ -17,8 +45,8 @@ def candidates():
         offset, limit = int(request.args.get('offset', 0)), int(request.args.get('limit', 50))
         if offset < 0 or not 1 <= limit <= 100:
             raise ValueError('分页无效')
-        return jsonify(code=0, message='success', data=service().candidates(
-            request.args.get('q', '').strip(), request.args.get('earlier') == '1', offset, limit))
+        data = service().candidates(request.args.get('q', '').strip(), request.args.get('earlier') == '1', offset, limit)
+        return jsonify(code=0, message='success', data=data)
     except ValueError as exc:
         return jsonify(code=400, message=str(exc), data=None), 400
 

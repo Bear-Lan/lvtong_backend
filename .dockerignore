@@ -16,3 +16,5 @@ tools/mediamtx/mediamtx.default.yml
 tools/yolo/
 uploads/
 *.log
+config/driver-intercom.local.json
+deploy/driver-board/runtime/

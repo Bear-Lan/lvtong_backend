@@ -70,7 +70,10 @@ class SystemConfigTests(unittest.TestCase):
     def test_invalid_batch_is_atomic_and_unknown_items_are_rejected(self):
         original = self.store.rows()
         for values in ({'transport.MCAST_PORT': 0}, {'unknown': 1}, {'middleware.RADAR_POINT_CLOUD_URL': 'javascript:bad'},
-                       {'voice.playbackDurationSec': float('nan')}, {'transport.MCAST_GROUP': '192.168.88.1'}):
+                       {'voice.playbackDurationSec': float('nan')}, {'transport.MCAST_GROUP': '192.168.88.1'},
+                       {'intake.displayUrl': 'http://127.0.0.1:7788/playText'},
+                       {'intake.displayUrl': 'http://127.0.0.1:65536/display'},
+                       {'intake.displayQrContent': 'https://example.com/\nextra'}):
             with self.assertRaises(ValueError): self.store.save(values)
         self.assertEqual(original, self.store.rows())
 

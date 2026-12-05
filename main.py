@@ -6,6 +6,7 @@
 - WebSocket: /ws
 """
 import logging
+import os
 import signal
 import sys
 
@@ -87,10 +88,24 @@ def create_app() -> Flask:
     init_session_sync(app, shared_session)
     from app.services.driver_intake import DriverIntake
     from app.api.driver_intake import intake_api
+    from app.api.driver_intercom import board_events_api, intercom_api
+    from app.devices.driver_intake_display import DriverIntakeDisplay
+    from app.devices.driver_intercom import DriverIntercom, load_intercom_settings
+    from app.db.device import DBDevice
+    from app.db.dictionary import DBDictionary
     driver_intake = DriverIntake(shared_session, IMAGE_STORAGE_ROOT)
+    lcd = DBDevice().getDevice('driver_intake_lcd')
+    intake_display = DriverIntakeDisplay(shared_session, lcd, DBDictionary().getAllNoPassTypes())
+    intercom = DriverIntercom(lcd, load_intercom_settings(os.environ.get('DRIVER_INTERCOM_CONFIG_FILE')))
     app.extensions['driver_intake'] = driver_intake
+    app.extensions['driver_intake_display'] = intake_display
+    app.extensions['driver_intercom'] = intercom
     app.register_blueprint(intake_api)
+    app.register_blueprint(intercom_api)
+    app.register_blueprint(board_events_api)
     driver_intake.start()
+    intake_display.start()
+    intercom.start()
 
     # 图像文件服务：接收任意本地绝对路径，返回文件内容
     @app.route('/api/image')
@@ -194,6 +209,11 @@ socketio = init_socketio(flask_app)
 # 注册 SIGINT/SIGTERM 让 Ctrl+C 能立即终止进程。
 def _shutdown_handler(signum, frame):
     print(f'\n[SHUTDOWN] 收到信号 {signum}，正在关闭…', flush=True)
+    for key in ('driver_intercom', 'driver_intake_display'):
+        try:
+            flask_app.extensions[key].stop()
+        except Exception:
+            logging.getLogger(__name__).exception('关闭主板服务失败')
     try:
         from app.services.radiation_detection import get_radiation_detection
         get_radiation_detection().shutdown()
@@ -343,6 +363,7 @@ if __name__ == '__main__':
                 sched.on_radar_data(
                     distance, mode, object_count, intrusion=intrusion,
                 )
+                flask_app.extensions['driver_intake_display'].on_distance(distance)
             return _on_distance
         radar.set_distance_callback(_make_distance_cb())
         def _on_varmc(parsed):

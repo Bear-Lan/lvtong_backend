@@ -41,3 +41,5 @@ uploads/
 
 # AI接收服务后端凭据
 config/intake.local.json
+config/driver-intercom.local.json
+deploy/driver-board/runtime/

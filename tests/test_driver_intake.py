@@ -112,6 +112,11 @@ class DriverIntakeTests(unittest.TestCase):
         snap = self.sessions.snapshot()
         return self.service.associate(rid, snap['sessionId'], snap['revision'], 'operator', **kwargs)
 
+    def test_removed_rescan_endpoint_is_unavailable(self):
+        response = self.webclient.post('/api/driver-intake/rescan', headers=self.auth,
+                                       json={'sessionId': self.sessions.snapshot()['sessionId']})
+        self.assertEqual(response.status_code, 404)
+
     def test_window_fixed_for_long_detection_and_earlier_search(self):
         recent = self.seed(age=470); older = self.seed(age=500)
         self.sync()

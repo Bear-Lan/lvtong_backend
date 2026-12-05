@@ -5,6 +5,8 @@ PyJWT
 psycopg2-binary
 sqlalchemy
 requests
+paho-mqtt==2.1.0
+agora-token-builder==1.0.0
 opencv-python
 numpy
 pyserial

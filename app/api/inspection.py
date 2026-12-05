@@ -4,7 +4,7 @@
 参考 Qt VehicleDatabase / LvTongPro::onConfirmClicked()。
 """
 from datetime import datetime, timezone
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, current_app, request, jsonify
 
 from app.db.vehicle import DBVehicle
 from app.db.product import DBProduct
@@ -434,6 +434,10 @@ def submit_inspection():
 
         if session_store and session_id:
             broadcast(session_store.mark_submitted(session_id, inspection_id))
+
+        display = current_app.extensions.get('driver_intake_display')
+        if display:
+            display.after_submission(body['result_status'], body.get('nopass_type'))
 
         return ok({'id': inspection_id}, '提交成功')
     else:

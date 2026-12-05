@@ -1,0 +1,12 @@
+name: whds-driver-board
+services:
+  mqtt:
+    image: eclipse-mosquitto:2.0
+    container_name: whds-driver-board-mqtt
+    restart: unless-stopped
+    ports:
+      - "192.168.88.202:1883:1883"
+    volumes:
+      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./runtime/passwords:/mosquitto/config/passwords:ro
+      - ./runtime/acl:/mosquitto/config/acl:ro

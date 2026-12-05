@@ -55,6 +55,7 @@ def defaults():
     scheduler = retire_legacy_distance_rules(json.loads((directory / 'scheduler_config.json').read_text(encoding='utf-8-sig')))
     scheduler['gateRelease']['requiredFrames'] = 5
     scheduler['tailCaptureOffsetMeters'] = 5.0
+    scheduler['lcdArrivalDistanceMeters'] = 10.0
     items['scheduler.workflow'] = scheduler
     items['voice.announce'] = json.loads((directory / 'voice_announce.json').read_text(encoding='utf-8-sig'))
     items['voice.playbackDurationSec'] = 3.0
@@ -71,7 +72,8 @@ def defaults():
     items.update({'capture.pollIntervalSec': .2, 'capture.maxPollSec': 180.0,
                   'capture.connectTimeoutSec': 3.0, 'capture.readTimeoutSec': 12.0})
     items.update({'intake.enabled': False, 'intake.station_id': '', 'intake.base_url': '',
-                  'intake.windowSeconds': 480, 'intake.pollIntervalSec': 2})
+                  'intake.windowSeconds': 480, 'intake.pollIntervalSec': 2,
+                  'intake.displayUrl': '', 'intake.displayQrContent': ''})
     return items
 
 
@@ -95,6 +97,17 @@ def validate(key, value, baseline):
         parsed = urlsplit(value) if isinstance(value, str) else None
         if parsed is None or value and (parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment):
             raise ValueError('AI接收服务地址须为不含口令的HTTP/HTTPS地址')
+    elif key == 'intake.displayUrl':
+        if not isinstance(value, str) or len(value) > 2048 or re.search(r'[\s\x00-\x1f\x7f]', value):
+            raise ValueError('显示屏地址无效')
+        if value:
+            parsed = urlsplit(value)
+            if (parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username is not None
+                    or parsed.query or parsed.fragment or parsed.path != '/display' or parsed.port == 0):
+                raise ValueError('显示屏地址须为不含口令、以 /display 结尾的 HTTP/HTTPS 地址')
+    elif key == 'intake.displayQrContent':
+        if not isinstance(value, str) or len(value) > 2048 or value != value.strip() or re.search(r'[\x00-\x1f\x7f]', value):
+            raise ValueError('显示屏二维码内容无效')
     elif key == 'scheduler.workflow':
         if not isinstance(value, dict) or not isinstance(value.get('thresholds'), list) or not isinstance(value.get('plcStateRules'), list):
             raise ValueError('调度配置须包含thresholds及plcStateRules数组')
@@ -103,6 +116,8 @@ def validate(key, value, baseline):
             raise ValueError('净空距离或连续帧数无效')
         if not _finite(value.get('tailCaptureOffsetMeters'), 0, 100):
             raise ValueError('车尾拍照偏移距离无效')
+        if not _finite(value.get('lcdArrivalDistanceMeters', 10), .1, 100):
+            raise ValueError('LCD 到车提示距离无效')
         ids = set()
         for threshold in value['thresholds']:
             if isinstance(threshold, dict) and threshold.get('id') in RETIRED_DISTANCE_RULES:

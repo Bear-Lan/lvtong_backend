@@ -1,0 +1,220 @@
+"""司机资料 LCD 屏显，使用控制板局域网 /display 接口。"""
+import base64
+import logging
+import math
+import re
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+import requests
+
+from app.services.system_config import value
+
+
+logger = logging.getLogger(__name__)
+DEFAULT_LINES = ('绿通车辆资料上传', '请扫码提交查验资料')
+DEFAULT_TIMEOUT = 60
+RESULT_TIMEOUT = 15
+PROMPTS = {
+    1: '绿通自助查验 请扫码拍照',
+    3: '请拍 拖车行驶证',
+    4: '请拍 挂车行驶证',
+    5: '行驶证不清晰，请重拍',
+    6: '查验合格 免费通行',
+}
+MANUAL_PROMPTS = (3, 4, 5)
+
+
+class DisplayUnavailable(RuntimeError):
+    pass
+
+
+class DriverIntakeDisplay:
+    def __init__(self, sessions, device=None, reasons=None):
+        self.sessions = sessions
+        device = device or {}
+        config = device.get('config')
+        config = config if isinstance(config, dict) else {}
+        host = device.get('ip_address')
+        port = config.get('httpPort', device.get('port') or 7788)
+        self.url = f'http://{host}:{port}/display' if host else value('intake.displayUrl', '')
+        self.qr_content = config.get('qrContent', '')
+        image_path = config.get('qrImagePath', 'assets/driver-board/mini-program-qrcode.png' if host else '')
+        if not self.qr_content and image_path:
+            try:
+                image = (Path(__file__).resolve().parents[2] / image_path).read_bytes()
+                if not image or len(image) > 1_500_000:
+                    raise ValueError('二维码图片大小无效')
+                self.qr_content = base64.b64encode(image).decode('ascii')
+            except (OSError, ValueError, TypeError):
+                logger.error('主板二维码图片读取失败，请核对 devices 中的 qrImagePath')
+        if not self.qr_content and not image_path:
+            self.qr_content = value('intake.displayQrContent', '')
+        self.reason_names = {str(row['code']): row['value'] for row in (reasons or [])
+                             if 'code' in row and isinstance(row.get('value'), str)}
+        self.prompts = dict(PROMPTS)
+        voice_prompts = config.get('voicePrompts')
+        for key, text in (voice_prompts if isinstance(voice_prompts, dict) else {}).items():
+            if str(key).isdigit() and int(key) in PROMPTS and isinstance(text, str) and text.strip():
+                self.prompts[int(key)] = text.strip()
+        self.default_lines = config.get('defaultLines', DEFAULT_LINES)
+        if (not isinstance(self.default_lines, (list, tuple)) or len(self.default_lines) != 2
+                or not all(isinstance(line, str) for line in self.default_lines)):
+            self.default_lines = DEFAULT_LINES
+        self.arrival_distance = (value('scheduler.workflow', {}) or {}).get('lcdArrivalDistanceMeters', 10)
+        self._http = requests.Session()
+        self._http.trust_env = False  # 控制板请求直接走现场网络。
+        self._lock = threading.Lock()
+        self._next_refresh = 0.0
+        self._result_until = 0.0
+        self._arrival_played = False
+        self._arrival_session_id = None
+        self._clear_frames = 0
+        self._arrival_lock = threading.Lock()
+        self._stopped = threading.Event()
+        self._thread = None
+
+    @property
+    def configured(self):
+        return bool(self.url and self.qr_content)
+
+    def start(self):
+        if self.configured and self._thread is None:
+            self._thread = threading.Thread(target=self._run, name='driver-intake-display', daemon=True)
+            self._thread.start()
+
+    def stop(self):
+        self._stopped.set()
+
+    def _send(self, lines, timeout, *, qr=True):
+        # Cmd 125 模板可将前两行文字与二维码同时显示。
+        body = {
+            'Cmd': 125,
+            'DateTime': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'info': {'line1': lines[0], 'line2': lines[1], 'line3': '', 'line4': '',
+                     'qrcode': self.qr_content if qr else '', 'picUrl': '', 'audio': '', 'timeout': timeout},
+        }
+        self._post(self.url, body)
+
+    def _post(self, url, body):
+        response = None
+        try:
+            response = self._http.post(url, json=body, timeout=(2, 2), allow_redirects=False)
+            if response.status_code != 200:
+                raise DisplayUnavailable('显示屏未返回成功回执，请稍后重试')
+            reply = response.json()
+        except (requests.RequestException, ValueError) as exc:
+            raise DisplayUnavailable('未收到显示屏的有效回执，请检查连接后重试') from exc
+        finally:
+            if response is not None:
+                response.close()
+        result = reply.get('result') if isinstance(reply, dict) else None
+        code = result.get('code') if isinstance(result, dict) else result
+        if type(code) is not int:
+            raise DisplayUnavailable('未收到显示屏的有效回执，请检查连接后重试')
+        if code != 0:
+            raise DisplayUnavailable('显示屏未接受提示，请稍后重试')
+
+    def _play_text(self, text):
+        parts = urlsplit(self.url)
+        self._post(urlunsplit(parts._replace(path='/playText')), {'soundText': text})
+
+    def play_prompt(self, step):
+        self.play_text(self.prompts[step])
+
+    def play_text(self, text):
+        if not self.url:
+            raise DisplayUnavailable('主板尚未配置')
+        if not isinstance(text, str) or not text.strip() or len(text) > 500 or re.search(r'[\x00-\x1f\x7f]', text):
+            raise ValueError('请输入1至500字的播报文字')
+        with self._lock:
+            self._play_text(text.strip())
+
+    def on_distance(self, distance):
+        if not self.url or type(distance) not in (int, float) or not math.isfinite(distance) or distance < 0:
+            return
+        try:
+            session = self.sessions.snapshot()
+        except Exception:
+            logger.exception('读取检测流程失败，跳过主板到车播报')
+            return
+        with self._arrival_lock:
+            session_id = session.get('sessionId') if session.get('phase') == 'detecting' else None
+            if session_id != self._arrival_session_id:
+                self._arrival_session_id = session_id
+                self._arrival_played = False
+                self._clear_frames = 0
+            if not session_id:
+                return
+            if distance == 0:
+                self._clear_frames = min(self._clear_frames + 1, 5)
+                if self._clear_frames == 5:
+                    self._arrival_played = False
+                return
+            self._clear_frames = 0
+            if self._arrival_played or distance >= self.arrival_distance:
+                return
+            self._arrival_played = True
+        self._background(self._play_arrival, session_id)
+
+    def _play_arrival(self, session_id):
+        with self._lock:
+            session = self.sessions.snapshot()
+            if session.get('phase') == 'detecting' and session.get('sessionId') == session_id:
+                self._play_text(self.prompts[1])
+
+    def after_submission(self, result_status, reason):
+        if self.url:
+            self._background(self._show_result, result_status, str(reason))
+
+    def _show_result(self, result_status, reason):
+        if result_status == 0:
+            text = self.prompts[6]
+            lines = text.rsplit(' ', 1)
+            if len(lines) == 1:
+                lines = (lines[0], '')
+        else:
+            text = self.reason_names.get(reason) or '查验不合格'
+            lines = (text, '付费通行')
+            if not self.reason_names.get(reason):
+                logger.warning('主板未找到不合格原因文字：%s', reason)
+        with self._lock:
+            try:
+                self._send(lines, RESULT_TIMEOUT, qr=False)
+                self._result_until = time.monotonic() + RESULT_TIMEOUT
+                self._next_refresh = self._result_until
+            except DisplayUnavailable as exc:
+                logger.warning('结果屏显失败：%s', exc)
+            self._play_text(text)
+
+    def _background(self, operation, *args):
+        def run():
+            try:
+                operation(*args)
+            except Exception:
+                logger.exception('主板自动提示失败')
+
+        threading.Thread(target=run, name='lcd-announcement', daemon=True).start()
+
+    def refresh(self):
+        with self._lock:
+            now = time.monotonic()
+            if now < self._result_until:
+                return
+            if now >= self._next_refresh:
+                self._next_refresh = now + 10
+                self._send(self.default_lines, DEFAULT_TIMEOUT)
+                self._next_refresh = time.monotonic() + 30
+
+    def _run(self):
+        while not self._stopped.is_set():
+            try:
+                self.refresh()
+            except DisplayUnavailable as exc:
+                logger.warning('司机资料显示屏刷新失败：%s', exc)
+            except Exception:
+                logger.exception('司机资料显示屏刷新异常')
+            self._stopped.wait(2)

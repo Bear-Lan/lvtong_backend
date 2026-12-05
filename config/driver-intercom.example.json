@@ -1,0 +1,16 @@
+{
+  "mqttUsername": "whds-pad",
+  "mqttClientId": "",
+  "mqttPassword": "",
+  "rtcMode": "vendor",
+  "tokenUrl": "",
+  "platformAppId": "",
+  "platformAppSecret": "",
+  "padTokenUrl": "",
+  "padTokenKey": "",
+  "rtcAppId": "",
+  "rtcAppCertificate": "",
+  "deviceLicense": "",
+  "deviceUid": "0",
+  "padUid": "1000000001"
+}
