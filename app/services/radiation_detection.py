@@ -17,6 +17,7 @@ import uuid
 
 DURATION = 6.0
 LIMIT = 15.0
+LIVE_FRESH_SECONDS = 2.0
 # 现场确认：先分别开上下内锁，再以同一包开启两个光源。
 START_GROUPS = (('xrayinlockup=true',), ('xrayinlockdown=true',),
                 ('xraysourceup=true', 'xraysourcedown=true'))
@@ -86,6 +87,7 @@ class RadiationDetection:
         self._stop_sent = set()
         self._abort = ''
         self._latest = None
+        self._latest_at = None
         self._opening_commands = ()
 
     def _save(self):
@@ -187,6 +189,7 @@ class RadiationDetection:
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
                 return
             self._latest = {'value': value, 'receivedAt': int(self._wall() * 1000)}
+            self._latest_at = self._clock()
             if self._state['phase'] == 'measuring' and self._state['active']:
                 elapsed = self._clock() - self._started
                 if 0 <= elapsed <= DURATION:
@@ -297,10 +300,15 @@ class RadiationDetection:
     def _snapshot(self):
         state = copy.deepcopy(self._state)
         data = self._plc()
+        latest = copy.deepcopy(self._latest)
+        if latest is not None:
+            # 浏览器与设备服务器可能未对时，新鲜度只按本进程收包经过时长计算。
+            age = max(0.0, self._clock() - self._latest_at)
+            latest.update(ageSeconds=round(age, 3), fresh=age <= LIVE_FRESH_SECONDS)
         state.update(durationSeconds=DURATION, threshold=LIMIT, unit='μSv/h',
                      elapsedSeconds=round(min(DURATION, max(0, (self._stop_issued if self._stop_issued is not None else self._clock()) - self._started)), 2)
                      if state['startedAt'] is not None else 0,
-                     latest=copy.deepcopy(self._latest), sources=_source_feedback(data),
+                     latest=latest, sources=_source_feedback(data),
                      gateLowered=_gate_lowered(data))
         return state
 

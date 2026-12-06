@@ -105,6 +105,43 @@ class RadiationDetectionTest(unittest.TestCase):
                         self.assertEqual(self.post(body).status_code, 409)
         self.assertEqual(self.sent, [])
 
+    def test_live_reading_freshness_uses_monotonic_receipt_age(self):
+        self.assertIsNone(self.service.status()['latest'])
+        self.service._wall = lambda: 1000000
+        self.service.record(.06)
+        latest = self.service.status()['latest']
+        self.assertEqual(latest, {'value': .06, 'receivedAt': 1000000000,
+                                  'ageSeconds': 0, 'fresh': True})
+        # 墙上时钟向前或向后调整都不能隐藏刚收到的有效数值。
+        for wall in (999955, 1000045, 0, 2000000):
+            self.service._wall = lambda: wall
+            response = self.client.get('/api/device/radiation-detection', headers=self.headers)
+            self.assertTrue(response.json['data']['latest']['fresh'])
+            self.assertEqual(response.json['data']['latest']['value'], .06)
+        self.now = 102
+        self.assertTrue(self.service.status()['latest']['fresh'])
+        self.now = 102.001
+        latest = self.service.status()['latest']
+        self.assertFalse(latest['fresh'])
+        self.assertEqual(latest['ageSeconds'], 2.001)
+        self.service.record(0)
+        latest = self.service.status()['latest']
+        self.assertTrue(latest['fresh'])
+        self.assertEqual(latest['value'], 0)
+        self.assertEqual(self.sent, [])
+
+    def test_live_reading_updates_after_completion_without_changing_peak(self):
+        self.measure(10)
+        completed = self.closed()
+        self.service.record(.06)
+        status = self.service.status()
+        self.assertEqual(status['phase'], 'completed')
+        self.assertEqual(status['revision'], completed['revision'])
+        self.assertEqual(status['result'], completed['result'])
+        self.assertEqual(status['samples'], completed['samples'])
+        self.assertEqual(status['latest']['value'], .06)
+        self.assertTrue(status['latest']['fresh'])
+
     def test_preconditions_require_live_gate_and_both_sources_off(self):
         variants = [None, feedback(fresh=False), feedback(source200=True), feedback(source160=True),
                     feedback(stickDownStatus=True), feedback(urgentStopStatus=True),
