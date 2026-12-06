@@ -91,15 +91,15 @@ class DriverIntakeTests(unittest.TestCase):
         self.network = patch('socket.socket', side_effect=AssertionError('No network allowed'))
         self.network.start(); self.addCleanup(self.network.stop)
 
-    def seed(self, age=60, plate='', pending=False):
+    def seed(self, age=60, plate='', pending=False, phone='13800000000', kinds=('license_main', 'goods'), received_at=None):
         rid = str(uuid.uuid4()); folder = self.catalog.root/'records'/rid; folder.mkdir(parents=True)
         photos = []
-        for kind in ('license_main', 'goods'):
-            pid = str(uuid.uuid4()); raw = (kind + rid).encode()
+        for index, kind in enumerate(kinds):
+            pid = str(uuid.uuid4()); raw = (kind + rid + str(index)).encode()
             (folder/(pid+'.jpg')).write_bytes(raw)
             photos.append({'id': pid, 'kind': kind, 'size': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()})
         self.catalog.ingest({'uuid': rid, 'cloud_confirmed': True, 'station_code': 'npu',
-            'received_at': int(time.time())-age, 'phone': '13800000000', 'local_photos': photos})
+            'received_at': received_at if received_at is not None else int(time.time())-age, 'phone': phone, 'local_photos': photos})
         item = self.catalog.get(rid)
         if not pending:
             item.update(plate=plate, ocr_status='done'); self.catalog.put(item)
@@ -112,13 +112,18 @@ class DriverIntakeTests(unittest.TestCase):
         snap = self.sessions.snapshot()
         return self.service.associate(rid, snap['sessionId'], snap['revision'], 'operator', **kwargs)
 
+    def choose_photo(self, item, index, adopted=True, **kwargs):
+        snap = self.sessions.snapshot()
+        return self.service.select_photo(item['uuid'], item['photos'][index]['id'], adopted,
+            snap['sessionId'], snap['revision'], 'operator', **kwargs)
+
     def test_removed_rescan_endpoint_is_unavailable(self):
         response = self.webclient.post('/api/driver-intake/rescan', headers=self.auth,
                                        json={'sessionId': self.sessions.snapshot()['sessionId']})
         self.assertEqual(response.status_code, 404)
 
     def test_window_fixed_for_long_detection_and_earlier_search(self):
-        recent = self.seed(age=470); older = self.seed(age=500)
+        recent = self.seed(age=470); older = self.seed(age=500, phone='13900000000')
         self.sync()
         with patch('app.services.driver_intake.time.time', return_value=time.time()+900):
             current = self.service.candidates()
@@ -149,7 +154,7 @@ class DriverIntakeTests(unittest.TestCase):
         self.assertTrue(all(self.service.valid_photo(item,p) for p in item['photos']))
 
     def test_multiple_pages_and_source_restart_without_loss(self):
-        for _ in range(4): self.seed()
+        for i in range(4): self.seed(phone='1380000000'+str(i))
         self.sync()
         self.assertGreaterEqual(self.transport.calls, 4)
         with self.engine.begin() as conn:
@@ -314,4 +319,212 @@ class DriverIntakeTests(unittest.TestCase):
         self.associate(None)
         with self.assertRaises(SessionConflict):
             self.sessions.patch(selected['sessionId'], selected['revision'],
-                [{'path':['form','phone'], 'value': item['phone']}])
+                [{'path':['licensePaths','license'], 'value': selected['draft']['licensePaths']['license']}])
+
+    def test_latest_upload_per_phone_before_search_and_late_ocr(self):
+        old = self.seed(age=100, plate='鄂A12345')
+        new = self.seed(age=20, pending=True)
+        other = self.seed(age=30, phone='13900000000')
+        self.sync()
+        self.assertCountEqual([x['uuid'] for x in self.service.candidates()['items']], [new['uuid'], other['uuid']])
+        old.update(plate='鄂B11111'); self.catalog.put(old); self.sync()
+        self.assertEqual(self.service.candidates(query=old['uuid'], earlier=True)['total'], 0)
+        self.assertEqual(self.service.candidates(query='鄂B11111', earlier=True)['total'], 0)
+        self.assertEqual(self.service.candidates(query=new['phone'])['items'][0]['uuid'], new['uuid'])
+
+    def test_preview_orders_main_trailer_then_goods_in_upload_order(self):
+        item = self.seed(kinds=('goods', 'license_trailer', 'license_main', 'goods')); self.sync()
+        photos = self.service.candidates()['items'][0]['photos']
+        self.assertEqual([p['kind'] for p in photos], ['license_main', 'license_trailer', 'goods', 'goods'])
+        self.assertEqual([p['id'] for p in photos[2:]], [item['photos'][0]['id'], item['photos'][3]['id']])
+
+    def test_same_second_upload_uses_arrival_order_even_after_replay(self):
+        first = self.seed(age=0); self.sync()
+        second = self.seed(received_at=first['received_at'])
+        self.sync()
+        self.assertEqual(self.service.candidates()['items'][0]['uuid'], second['uuid'])
+        first.update(plate='鄂A12345'); self.catalog.put(first); self.sync()
+        with self.engine.begin() as conn:
+            conn.execute(update(sync_state).values(source_id=str(uuid.uuid4())))
+        self.sync()
+        self.assertEqual(self.service.candidates()['items'][0]['uuid'], second['uuid'])
+
+    def test_individual_goods_accumulate_and_cancel_keeps_last_phone(self):
+        a = self.seed(age=60, kinds=('license_main', 'goods', 'goods'))
+        b = self.seed(age=30, phone='13900000000')
+        self.sync()
+        self.choose_photo(a, 1)
+        self.choose_photo(a, 2)
+        selected = self.choose_photo(b, 1)
+        goods = selected['draft']['captureLists']['goods']
+        self.assertEqual(len(goods), 3)
+        self.assertNotIn('licensePaths', selected['draft'])
+        self.assertEqual(selected['draft']['form']['phone'], b['phone'])
+        result = self.choose_photo(b, 1, False)
+        self.assertEqual(result['draft']['captureLists']['goods'], goods[:2])
+        self.assertEqual(result['draft']['form']['phone'], b['phone'])
+        self.assertFalse(next(i for i in self.service.candidates()['items'] if i['uuid'] == b['uuid'])['photos'][1]['adopted'])
+        self.choose_photo(a, 1, False)
+        result = self.choose_photo(a, 2, False)
+        self.assertEqual(result['draft']['captureLists']['goods'], [])
+        self.assertEqual(result['draft']['captureThumbs']['goods'], '')
+        self.assertEqual(result['draft']['form']['phone'], b['phone'])
+        self.assertNotIn('intakeSelection', result)
+
+    def test_license_slots_replace_independently_and_manual_edits_survive(self):
+        a = self.seed(kinds=('license_main', 'license_trailer', 'goods'))
+        b = self.seed(age=30, phone='13900000000')
+        self.sync()
+        self.choose_photo(a, 0)
+        trailer = self.choose_photo(a, 1)['draft']['licensePaths']['licenseGc']
+        result = self.choose_photo(b, 0)
+        self.assertEqual(result['draft']['licensePaths']['licenseGc'], trailer)
+        self.assertEqual({p['uuid'] for p in result['intakeSelection']['photos']}, {a['uuid'], b['uuid']})
+        a_row = next(i for i in self.service.candidates()['items'] if i['uuid'] == a['uuid'])
+        self.assertFalse(a_row['photos'][0]['adopted'])
+        self.assertTrue(a_row['photos'][1]['adopted'])
+        self.sessions.patch(result['sessionId'], result['revision'], [
+            {'path':['licensePaths','license'], 'value':'/api/images/manual.jpg'},
+            {'path':['captureThumbs','license'], 'value':'/api/images/manual.jpg'}])
+        result = self.choose_photo(a, 1, False)
+        self.assertEqual(result['draft']['licensePaths']['license'], '/api/images/manual.jpg')
+        self.assertEqual(result['draft']['captureThumbs']['license'], '/api/images/manual.jpg')
+        self.assertEqual(result['draft']['licensePaths']['licenseGc'], '')
+        self.assertTrue(result['draft']['manualPhotos']['license'])
+        self.assertNotIn('intakeSelection', result)
+
+    def test_upload_replacement_cannot_modify_adopted_copy_or_submitted_history(self):
+        old = self.seed(age=100); self.sync()
+        selected = self.associate(old['uuid'])
+        url = selected['draft']['captureLists']['goods'][0]
+        adopted_path = self.sessions.image_root / url.removeprefix('/api/images/')
+        source = self.service.photo_path(old, old['photos'][1])
+        original = source.read_bytes()
+        self.assertNotEqual(source, adopted_path)
+        self.assertNotEqual(source.stat().st_ino, adopted_path.stat().st_ino)
+        source.write_bytes(b'overwritten cache')
+        self.assertEqual(adopted_path.read_bytes(), original)
+        source.unlink()
+        new = self.seed(age=0); self.sync()
+        self.assertEqual(self.service.candidates()['items'][0]['uuid'], new['uuid'])
+        self.assertEqual(self.sessions.snapshot()['draft'], selected['draft'])
+        self.sessions.mark_submitted(selected['sessionId'], 321)
+        self.sessions.record('booking_reset', {}); self.sessions.record('booking_accepted', {})
+        self.associate(new['uuid'])
+        self.assertEqual(adopted_path.read_bytes(), original)
+        with self.engine.connect() as conn:
+            row = conn.execute(select(bindings).where(bindings.c.submitted_id == 321)).mappings().one()
+        self.assertEqual(row['key'], 'npu:'+old['uuid'])
+
+    def test_one_click_replaces_photo_targets_and_cancel_retains_phone(self):
+        a = self.seed(phone='13900000000', kinds=('license_main', 'license_trailer', 'goods'))
+        b = self.seed(age=30)
+        self.sync(); self.associate(a['uuid'])
+        result = self.associate(b['uuid'], replace=True)
+        self.assertEqual(result['draft']['licensePaths']['licenseGc'], '')
+        self.assertEqual(len(result['draft']['captureLists']['goods']), 1)
+        self.assertEqual({p['uuid'] for p in result['intakeSelection']['photos']}, {b['uuid']})
+        result = self.associate(None)
+        self.assertEqual(result['draft']['form']['phone'], b['phone'])
+        self.assertEqual(result['draft']['licensePaths']['license'], '')
+
+    def test_single_adoption_needs_only_selected_photo_and_rollback_is_atomic(self):
+        item = self.seed(); self.sync()
+        self.service.photo_path(item, item['photos'][0]).unlink()
+        self.transport.bad_photo = True
+        selected = self.choose_photo(item, 1)
+        before = copy.deepcopy(selected)
+        with self.assertRaises(ValueError): self.choose_photo(item, 0)
+        self.assertEqual(self.sessions.snapshot(), before)
+        self.transport.bad_photo = False
+        with patch.object(self.sessions, '_touch', side_effect=RuntimeError('injected')):
+            with self.assertRaises(RuntimeError): self.choose_photo(item, 1, False)
+        self.assertEqual(self.sessions.snapshot(), before)
+        with self.engine.connect() as conn:
+            self.assertEqual(len(conn.execute(select(bindings)).all()), 1)
+
+    def test_photo_api_validates_action_and_shared_revision(self):
+        item = self.seed(); self.sync(); s = self.sessions.snapshot()
+        body = {'uuid': item['uuid'], 'photoId': item['photos'][1]['id'], 'adopted':True,
+                'sessionId':s['sessionId'], 'revision':s['revision']}
+        post = lambda data: self.webclient.post('/api/driver-intake/selection', headers=self.auth, json=data)
+        self.assertEqual(self.webclient.post('/api/driver-intake/selection', json=body).status_code, 401)
+        for invalid in ({'adopted':1}, {'photoId':None}, {'uuid':None}):
+            self.assertEqual(post({**body, **invalid}).status_code, 400)
+        self.assertEqual(post({**body, 'photoId':str(uuid.uuid4())}).status_code, 404)
+        result = post(body)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(post(body).status_code, 409)
+        self.assertTrue(self.service.candidates()['items'][0]['photos'][1]['adopted'])
+        self.assertEqual(post({**body, 'adopted':False, 'revision':result.json['data']['revision']}).status_code, 200)
+
+    def test_legacy_selection_remains_cancelable_without_overwriting_manual_images(self):
+        item = self.seed(); self.sync()
+        urls = [self.service.photo_url(item, p) for p in item['photos']]
+        with self.sessions.transaction() as doc:
+            doc['draft'] = {'form':{'phone':item['phone']}, 'licensePaths':{'license':urls[0]},
+                            'captureThumbs':{'license':urls[0], 'goods':urls[1]}, 'captureLists':{'goods':[urls[1]]}}
+            doc['intakeSelection'] = {'uuid':item['uuid'], 'station_id':'npu', 'phone':item['phone'], 'plate':''}
+        self.assertTrue(all(p['adopted'] for p in self.service.candidates()['items'][0]['photos']))
+        result = self.choose_photo(item, 1, False)
+        self.assertEqual(result['intakeSelection']['version'], 2)
+        self.assertEqual(result['draft']['licensePaths']['license'], urls[0])
+        self.assertEqual(result['draft']['captureLists']['goods'], [])
+
+    def crop_license(self, label):
+        snap = self.sessions.snapshot()
+        paths = snap['draft']['licensePaths']
+        main = '/api/images/crop-'+label+'-main.jpg' if paths.get('license') else ''
+        trailer = '/api/images/crop-'+label+'-trailer.jpg' if paths.get('licenseGc') else ''
+        context = {'inputSource':paths.get('license', ''), 'inputHangSource':paths.get('licenseGc', ''),
+                   'source':main, 'hangSource':trailer, 'stitchedSource':'/api/images/crop-'+label+'-stitched.jpg',
+                   'baseRevision':snap['revision']}
+        changes = [{'path':['aiContext','license'], 'value':context},
+                   {'path':['licensePaths','license'], 'value':main},
+                   {'path':['licensePaths','licenseGc'], 'value':trailer},
+                   {'path':['licensePaths','licenseStitched'], 'value':context['stitchedSource']},
+                   {'path':['captureThumbs','license'], 'value':main or trailer}]
+        changes = [{**c, 'origin':'ai', 'aiGroup':'license', 'aiBaseRevision':snap['revision']} for c in changes]
+        return self.sessions.patch(snap['sessionId'], snap['revision'], changes), changes
+
+    def test_adoption_tracks_repeated_ai_crop_and_cancel_clears_derived_photo(self):
+        item = self.seed(kinds=('license_main', 'license_trailer', 'goods')); self.sync()
+        self.choose_photo(item, 0)
+        cropped, _ = self.crop_license('first')
+        self.assertTrue(self.service.candidates()['items'][0]['photos'][0]['adopted'])
+        self.choose_photo(item, 1)
+        cropped, late_changes = self.crop_license('second')
+        photos = self.service.candidates()['items'][0]['photos']
+        self.assertTrue(photos[0]['adopted']); self.assertTrue(photos[1]['adopted'])
+        self.assertEqual(cropped['intakeSelection']['photos'][0]['current_url'], cropped['draft']['licensePaths']['license'])
+        result = self.choose_photo(item, 0, False)
+        self.assertEqual(result['draft']['licensePaths']['license'], '')
+        self.assertEqual(result['draft']['licensePaths']['licenseStitched'], '')
+        self.assertEqual(result['draft']['captureThumbs']['license'], cropped['draft']['licensePaths']['licenseGc'])
+        result = self.sessions.patch(result['sessionId'], result['revision'], late_changes)
+        self.assertEqual(result['draft']['licensePaths']['license'], '', '迟到的AI裁剪不能恢复已取消采用的照片')
+        result = self.choose_photo(item, 1, False)
+        self.assertEqual(result['draft']['licensePaths']['licenseGc'], '')
+        self.assertEqual(result['draft']['captureThumbs']['license'], '')
+        self.assertNotIn('intakeSelection', result)
+
+    def test_manual_replacement_after_crop_is_not_owned_by_upload(self):
+        item = self.seed(); self.sync(); self.choose_photo(item, 0)
+        cropped, _ = self.crop_license('first')
+        self.sessions.patch(cropped['sessionId'], cropped['revision'], [
+            {'path':['licensePaths','license'], 'value':'/api/images/manual.jpg'},
+            {'path':['captureThumbs','license'], 'value':'/api/images/manual.jpg'}])
+        self.assertFalse(self.service.candidates()['items'][0]['photos'][0]['adopted'])
+        result = self.choose_photo(item, 0, False)
+        self.assertEqual(result['draft']['licensePaths']['license'], '/api/images/manual.jpg')
+
+    def test_submission_binds_only_records_with_remaining_adopted_photos(self):
+        a = self.seed(phone='13900000000'); b = self.seed(age=30)
+        self.sync(); self.choose_photo(a, 0); selected = self.choose_photo(b, 1)
+        self.sessions.patch(selected['sessionId'], selected['revision'], [
+            {'path':['licensePaths','license'], 'value':'/api/images/manual.jpg'},
+            {'path':['captureThumbs','license'], 'value':'/api/images/manual.jpg'}])
+        self.sessions.mark_submitted(selected['sessionId'], 456)
+        with self.engine.connect() as conn:
+            rows = conn.execute(select(bindings)).mappings().all()
+        self.assertEqual([(r['key'], r['submitted_id']) for r in rows], [('npu:'+b['uuid'],456)])

@@ -57,7 +57,7 @@ PARAMETER_DESCRIPTIONS = {
     'middleware.AI_LOAD_RATE_URL': '货物装载率AI分割接口地址；首次建档未单配时沿用AI_DETECT_URL，建档后两项独立维护。',
     'middleware.OCR_SERVICE_URL': '行驶证文字识别服务基础地址，用于读取号牌、核定载质量、总质量等信息。',
     'middleware.TTS_CONTROL_URL': '旧HTTP语音控制地址，兼容保留；当前预置语音通过UDP组播发送，不使用此地址。',
-    'scheduler.workflow': '检测距离调度及PLC兼容规则。距离单位均为米；业务空闲只由提交或重置恢复，光幕关闭只恢复语音1资格。',
+    'scheduler.workflow': '检测距离调度及PLC兼容规则。距离单位均为米；业务空闲与语音1资格随提交或重置恢复，检测流程中的光幕关闭只记录时间。',
     'voice.announce': '前后语音播报方向、业务语音编号及循环间隔；通过UDP组播交给中间件执行，不使用海康对讲。',
     'voice.playbackDurationSec': '前后共用的内部播放保护时长，单位秒；任一方向成功发送后重新计时。保护期间语音1不抢播，其他业务语音可抢占。不是设备播放完成回执。',
     'voice.varmcFreshSec': 'VARMC播报信号有效期，单位秒；超过该时长未收到合法VARMC时暂停语音1。与VMRMC小车距离显示独立。',

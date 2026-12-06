@@ -30,7 +30,6 @@ class LaneAnnounceService:
         self._lock = threading.RLock()
         self._last_varmc_at: float | None = None
         self._voice_idle_blocked = False
-        self._voice_idle_rearmed = False
         self._idle_looping = False
         self._idle_thread: threading.Thread | None = None
         self._prev_booking = False
@@ -80,19 +79,11 @@ class LaneAnnounceService:
         if light_rise and detecting:
             self.on_light_curtain()
 
-        if light_fall and (not booking_rise or detecting):
-            if detecting:
-                from app.api.booking import set_booking_state, _now_iso
-                from app.services.inspection_session import record_event
-                set_booking_state(closelightscreen_time=_now_iso())
-                record_event('booking_state')
-            # 只重置语音可招揽状态，绝不修改检测状态或调用检测复位/放行。
-            with self._lock:
-                self._voice_idle_blocked = False
-                self._voice_idle_rearmed = True
-                resume = self._has_varmc_unlocked()
-            if resume:
-                self._ensure_idle_loop()
+        if light_fall and detecting:
+            from app.api.booking import set_booking_state, _now_iso
+            from app.services.inspection_session import record_event
+            set_booking_state(closelightscreen_time=_now_iso())
+            record_event('booking_state')
 
     # ---------- 对外：业务事件 ----------
 
@@ -193,7 +184,6 @@ class LaneAnnounceService:
     def on_reset_to_idle(self) -> None:
         with self._lock:
             self._voice_idle_blocked = False
-            self._voice_idle_rearmed = False
             self._release_pending = False
             self._said_session.clear()
             target = self._has_varmc_unlocked()
@@ -204,10 +194,9 @@ class LaneAnnounceService:
         print(f'[{_ts()}] [ANNOUNCE] 已复位，可恢复空闲播报', flush=True)
 
     def stop_idle_loop(self) -> None:
-        # 新预约/受理等原有停止入口，优先于上一轮光幕恢复状态。
+        # 预约/受理后持续暂停招揽，恢复业务空闲时统一解除。
         with self._lock:
             self._voice_idle_blocked = True
-            self._voice_idle_rearmed = False
         self._stop_idle_loop()
 
     # ---------- 内部 ----------
@@ -240,10 +229,10 @@ class LaneAnnounceService:
             return True
 
     def _can_voice1_unlocked(self) -> bool:
-        """招揽语音资格与业务空闲独立；光幕关闭不结束本次检测。"""
+        """招揽语音仅在业务空闲且暂停状态已解除时允许。"""
         if self._voice_idle_blocked:
             return False
-        return self._voice_idle_rearmed or self._is_system_idle_unlocked()
+        return self._is_system_idle_unlocked()
 
     def _announce_session_once(self, step: int) -> bool:
         with self._lock:

@@ -59,7 +59,7 @@ def photo(rid, photo_id):
         selected = next((p for p in item['photos'] if p['id'] == photo_id), None)
         if not selected:
             raise KeyError()
-        service().materialize(item)
+        service().materialize(item, [selected])
         return send_file(service().photo_path(item, selected), mimetype='image/jpeg', conditional=False)
     except KeyError:
         return jsonify(code=404, message='照片不存在', data=None), 404
@@ -71,15 +71,23 @@ def photo(rid, photo_id):
 @login_required
 def selection():
     body = request.get_json(silent=True)
-    if not isinstance(body, dict) or set(body) - {'uuid','sessionId','revision','replace','allowMismatch'}:
+    if not isinstance(body, dict) or set(body) - {'uuid','sessionId','revision','replace','allowMismatch','photoId','adopted'}:
         return jsonify(code=400, message='请求参数无效', data=None), 400
     if type(body.get('revision')) is not int or not isinstance(body.get('sessionId'), str) or body.get('uuid') is not None and not isinstance(body['uuid'], str):
         return jsonify(code=400, message='会话和版本无效', data=None), 400
     if any(k in body and type(body[k]) is not bool for k in ('replace', 'allowMismatch')):
         return jsonify(code=400, message='确认参数须为布尔值', data=None), 400
+    if ('photoId' in body or 'adopted' in body) and (
+            not isinstance(body.get('uuid'), str) or not isinstance(body.get('photoId'), str)
+            or not body['photoId'] or type(body.get('adopted')) is not bool):
+        return jsonify(code=400, message='照片选择参数无效', data=None), 400
     try:
-        snapshot = service().associate(body.get('uuid'), body['sessionId'], body['revision'], request.gc_user['username'],
-            body.get('replace', False), body.get('allowMismatch', False))
+        if 'photoId' in body:
+            snapshot = service().select_photo(body['uuid'], body['photoId'], body['adopted'],
+                body['sessionId'], body['revision'], request.gc_user['username'], body.get('allowMismatch', False))
+        else:
+            snapshot = service().associate(body.get('uuid'), body['sessionId'], body['revision'], request.gc_user['username'],
+                body.get('replace', False), body.get('allowMismatch', False))
         broadcast(snapshot)
         return jsonify(code=0, message='success', data=snapshot)
     except SessionConflict as exc:

@@ -258,6 +258,7 @@ class InspectionSessionStore:
             self._touch(doc, actor)
             if client_id:
                 doc['activeClientId'] = client_id
+            original_license_paths = dict(doc['draft'].get('licensePaths', {}))
             for path, key, value, change in prepared:
                 if path[0] == 'manualFields' and manual.get(path[1]): value = True
                 if path[0] == 'manualPhotos' and doc['draft'].get('manualPhotos', {}).get(path[1]): value = True
@@ -271,6 +272,17 @@ class InspectionSessionStore:
                     if photo in MANUAL_PHOTO_FIELDS:
                         doc['draft'].setdefault('manualPhotos', {})[photo] = True
                         doc['_versions']['manualPhotos.' + photo] = doc['revision']
+            # Keep adopted photo identity through accepted AI crop updates.
+            # Manual replacements never inherit the old upload's identity.
+            selection = doc.get('intakeSelection') or {}
+            if selection.get('version') == 2:
+                for path, _, value, change in prepared:
+                    if change.get('origin') != 'ai' or path[0] != 'licensePaths' or path[1] not in ('license', 'licenseGc') or not value:
+                        continue
+                    kind = 'license_main' if path[1] == 'license' else 'license_trailer'
+                    for photo in selection.get('photos', []):
+                        if photo['kind'] == kind and original_license_paths.get(path[1]) in (photo['url'], photo.get('current_url', photo['url'])):
+                            photo['current_url'] = value
             for field, protected in manual.items():
                 if protected:
                     doc['draft'].setdefault('aiMarks', {})[field] = ''
