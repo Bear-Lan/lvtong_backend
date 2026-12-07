@@ -38,6 +38,24 @@ def voice_prompts():
     return jsonify(code=0, message='已发送语音提示', data=None)
 
 
+@intake_api.post('/retake')
+@login_required
+def retake():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or set(body) != {'kind'}:
+        return jsonify(code=400, message='请选择需要重拍的照片类型', data=None), 400
+    display = current_app.extensions.get('driver_intake_display')
+    if not display or not display.url:
+        return jsonify(code=503, message='主板尚未配置', data=None), 503
+    try:
+        text = display.request_retake(body['kind'])
+    except ValueError as exc:
+        return jsonify(code=400, message=str(exc), data=None), 400
+    except DisplayUnavailable as exc:
+        return jsonify(code=502, message=str(exc), data=None), 502
+    return jsonify(code=0, message='已发送重拍提示', data={'text': text})
+
+
 @intake_api.get('/candidates')
 @login_required
 def candidates():

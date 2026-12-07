@@ -17,19 +17,40 @@ from app.services.system_config import value
 logger = logging.getLogger(__name__)
 DEFAULT_LINES = ('绿通车辆资料上传', '请扫码提交查验资料')
 DEFAULT_TIMEOUT = 60
-RESULT_TIMEOUT = 15
+RESULT_TIMEOUT = 10
+RESULT_TEXTS = {0: '检验合格，请通行', 1: '检验不合格，请缴费通行'}
 PROMPTS = {
     1: '绿通自助查验 请扫码拍照',
     3: '请拍 拖车行驶证',
     4: '请拍 挂车行驶证',
     5: '行驶证不清晰，请重拍',
-    6: '查验合格 免费通行',
+    6: '检验合格，请通行',
 }
 MANUAL_PROMPTS = (3, 4, 5)
+RETAKE_PROMPTS = {
+    'license_main': '行驶证不清晰，请重新拍照',
+    'license_trailer': '挂车证不清晰，请重新拍照',
+    'goods': '货物照不清晰，请重新拍照',
+}
 
 
 class DisplayUnavailable(RuntimeError):
     pass
+
+
+def normalize_result_image(image):
+    if image is None or image == '':
+        return ''
+    if not isinstance(image, str) or len(image) > 2_000_100 or not image.startswith('data:image/jpeg;base64,'):
+        raise ValueError('结果截图须为不超过1.5MB的JPEG图片')
+    encoded = image.split(',', 1)[1]
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except ValueError as exc:
+        raise ValueError('结果截图编码无效') from exc
+    if not raw.startswith(b'\xff\xd8\xff') or not raw.endswith(b'\xff\xd9') or len(raw) > 1_500_000:
+        raise ValueError('结果截图须为不超过1.5MB的JPEG图片')
+    return encoded
 
 
 class DriverIntakeDisplay:
@@ -89,13 +110,14 @@ class DriverIntakeDisplay:
     def stop(self):
         self._stopped.set()
 
-    def _send(self, lines, timeout, *, qr=True):
+    def _send(self, lines, timeout, *, qr=True, image=None):
         # Cmd 125 模板可将前两行文字与二维码同时显示。
         body = {
             'Cmd': 125,
             'DateTime': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
             'info': {'line1': lines[0], 'line2': lines[1], 'line3': '', 'line4': '',
-                     'qrcode': self.qr_content if qr else '', 'picUrl': '', 'audio': '', 'timeout': timeout},
+                     'qrcode': image if image is not None else self.qr_content if qr else '',
+                     'picUrl': '', 'audio': '', 'timeout': timeout},
         }
         self._post(self.url, body)
 
@@ -133,6 +155,27 @@ class DriverIntakeDisplay:
         with self._lock:
             self._play_text(text.strip())
 
+    def request_retake(self, kind):
+        if not isinstance(kind, str) or kind not in RETAKE_PROMPTS:
+            raise ValueError('请选择行驶证、挂车证或货物照')
+        if not self.url:
+            raise DisplayUnavailable('主板尚未配置')
+        text = RETAKE_PROMPTS[kind]
+        errors = []
+        with self._lock:
+            try:
+                self._send((text, self.default_lines[1]), DEFAULT_TIMEOUT)
+                self._next_refresh = time.monotonic() + DEFAULT_TIMEOUT
+            except DisplayUnavailable as exc:
+                errors.append(f'屏幕文字更新失败（{exc}）')
+            try:
+                self._play_text(text)
+            except DisplayUnavailable as exc:
+                errors.append(f'语音提示发送失败（{exc}）')
+        if errors:
+            raise DisplayUnavailable('，'.join(errors))
+        return text
+
     def on_distance(self, distance):
         if not self.url or type(distance) not in (int, float) or not math.isfinite(distance) or distance < 0:
             return
@@ -166,24 +209,15 @@ class DriverIntakeDisplay:
             if session.get('phase') == 'detecting' and session.get('sessionId') == session_id:
                 self._play_text(self.prompts[1])
 
-    def after_submission(self, result_status, reason):
+    def after_submission(self, result_status, reason=None, image=''):
         if self.url:
-            self._background(self._show_result, result_status, str(reason))
+            self._background(self._show_result, result_status, str(reason), image)
 
-    def _show_result(self, result_status, reason):
-        if result_status == 0:
-            text = self.prompts[6]
-            lines = text.rsplit(' ', 1)
-            if len(lines) == 1:
-                lines = (lines[0], '')
-        else:
-            text = self.reason_names.get(reason) or '查验不合格'
-            lines = (text, '付费通行')
-            if not self.reason_names.get(reason):
-                logger.warning('主板未找到不合格原因文字：%s', reason)
+    def _show_result(self, result_status, reason, image=''):
+        text = RESULT_TEXTS[1 if result_status == 1 else 0]
         with self._lock:
             try:
-                self._send(lines, RESULT_TIMEOUT, qr=False)
+                self._send((text, ''), RESULT_TIMEOUT, image=image)
                 self._result_until = time.monotonic() + RESULT_TIMEOUT
                 self._next_refresh = self._result_until
             except DisplayUnavailable as exc:
@@ -217,4 +251,5 @@ class DriverIntakeDisplay:
                 logger.warning('司机资料显示屏刷新失败：%s', exc)
             except Exception:
                 logger.exception('司机资料显示屏刷新异常')
-            self._stopped.wait(2)
+            delay = max(0.05, min(2, self._next_refresh - time.monotonic()))
+            self._stopped.wait(delay)
