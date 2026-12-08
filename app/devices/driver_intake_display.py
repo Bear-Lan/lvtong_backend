@@ -35,12 +35,21 @@ class DisplayUnavailable(RuntimeError):
 class DriverIntakeDisplay:
     def __init__(self, sessions, device=None, reasons=None):
         self.sessions = sessions
-        device = device or {}
+        # 生产传入下屏 .133、上屏 .134；保留单设备入参以兼容既有调用。
+        devices = device if isinstance(device, (list, tuple)) else [device]
+        devices = [item for item in devices if isinstance(item, dict)] or [{}]
+        device = devices[0]
         config = device.get('config')
         config = config if isinstance(config, dict) else {}
         host = device.get('ip_address')
         port = config.get('httpPort', device.get('port') or 7788)
-        self.url = f'http://{host}:{port}/display' if host else value('intake.displayUrl', '')
+        fallback_url = value('intake.displayUrl', '')
+        self.urls = tuple(
+            f"http://{item.get('ip_address')}:{((item.get('config') if isinstance(item.get('config'), dict) else {}).get('httpPort', item.get('port') or 7788))}/display"
+            for item in devices if item.get('ip_address')
+        ) or ((fallback_url,) if fallback_url else ())
+        # 兼容 API 的可用性判断；实际下发始终遍历所有 urls。
+        self.url = self.urls[0] if self.urls else ''
         self.qr_content = config.get('qrContent', '')
         image_path = config.get('qrImagePath', 'assets/driver-board/mini-program-qrcode.png' if host else '')
         if not self.qr_content and image_path:
@@ -97,7 +106,7 @@ class DriverIntakeDisplay:
             'info': {'line1': lines[0], 'line2': lines[1], 'line3': '', 'line4': '',
                      'qrcode': self.qr_content if qr else '', 'picUrl': '', 'audio': '', 'timeout': timeout},
         }
-        self._post(self.url, body)
+        self._post_all('/display', body)
 
     def _post(self, url, body):
         response = None
@@ -118,9 +127,21 @@ class DriverIntakeDisplay:
         if code != 0:
             raise DisplayUnavailable('显示屏未接受提示，请稍后重试')
 
+    def _post_all(self, path, body):
+        """向上下屏同步下发；单屏异常不阻止另一屏，均失败才返回错误。"""
+        failures = []
+        for display_url in self.urls:
+            parts = urlsplit(display_url)
+            try:
+                self._post(urlunsplit(parts._replace(path=path)), body)
+            except DisplayUnavailable as exc:
+                failures.append(exc)
+                logger.warning('司机资料屏 %s 下发失败：%s', parts.hostname, exc)
+        if failures and len(failures) == len(self.urls):
+            raise DisplayUnavailable('所有显示屏均未收到有效回执，请检查连接后重试')
+
     def _play_text(self, text):
-        parts = urlsplit(self.url)
-        self._post(urlunsplit(parts._replace(path='/playText')), {'soundText': text})
+        self._post_all('/playText', {'soundText': text})
 
     def play_prompt(self, step):
         self.play_text(self.prompts[step])

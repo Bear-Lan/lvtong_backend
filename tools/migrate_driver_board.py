@@ -23,16 +23,19 @@ def main():
     from sqlalchemy import text
 
     SystemConfigStore(engine).initialize()
-    sql = (ROOT / 'migrations/20261205_driver_intake_lcd.sql').read_text()
+    sql = (ROOT / 'migrations/20261205_driver_intake_lcd.sql').read_text(encoding='utf-8')
     with engine.begin() as conn:
         conn.exec_driver_sql(sql)
-        row = conn.execute(text("SELECT device_id, ip_address, port, config FROM devices "
-                                "WHERE device_id='driver_intake_lcd'")).mappings().one()
-        config = json.loads(row['config'])
+        rows = conn.execute(text("SELECT device_id, ip_address, port, config FROM devices "
+                                 "WHERE device_id IN ('driver_intake_lcd', 'driver_intake_lcd_top') "
+                                 "ORDER BY CASE device_id WHEN 'driver_intake_lcd' THEN 1 ELSE 2 END")).mappings().all()
+        if len(rows) != 2:
+            raise RuntimeError('司机查验上下屏设备记录未完整创建')
+        config = json.loads(rows[0]['config'])
         distance = conn.execute(text("SELECT value->>'lcdArrivalDistanceMeters' FROM config "
                                      "WHERE key='scheduler.workflow'")).scalar_one()
-    print(json.dumps({'deviceId': row['device_id'], 'ip': row['ip_address'], 'port': row['port'],
-                      'serialNumber': config['serialNumber'], 'mqttHost': config['mqttHost'],
+    print(json.dumps({'devices': [{'deviceId': row['device_id'], 'ip': row['ip_address'], 'port': row['port']}
+                                  for row in rows], 'serialNumber': config['serialNumber'], 'mqttHost': config['mqttHost'],
                       'arrivalDistanceMeters': float(distance),
                       'voicePromptIds': sorted(config['voicePrompts'])}, ensure_ascii=False))
 

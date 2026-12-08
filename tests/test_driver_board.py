@@ -157,6 +157,34 @@ class DriverBoardTests(unittest.TestCase):
         self.assertEqual(info['qrcode'], display.qr_content)
         self.assertEqual(info['picUrl'], '')
 
+    def test_upper_and_lower_receive_identical_screen_and_voice_commands(self):
+        devices = [
+            {'ip_address': '192.0.2.133', 'port': 7788, 'config': {'qrContent': 'test-qr'}},
+            {'ip_address': '192.0.2.134', 'port': 7788, 'config': {'qrContent': 'test-qr'}},
+        ]
+        display = DriverIntakeDisplay(self.sessions, devices, self.reasons)
+        display._http.post = Mock(return_value=Mock(status_code=200, json=lambda: {'result': {'code': 0}}))
+        display._send(('第一行', '第二行'), 60)
+        display.play_text('请扫码拍照')
+        calls = display._http.post.call_args_list
+        self.assertEqual([call.args[0] for call in calls], [
+            'http://192.0.2.133:7788/display', 'http://192.0.2.134:7788/display',
+            'http://192.0.2.133:7788/playText', 'http://192.0.2.134:7788/playText',
+        ])
+        self.assertEqual(calls[0].kwargs['json'], calls[1].kwargs['json'])
+        self.assertEqual(calls[2].kwargs['json'], calls[3].kwargs['json'])
+
+    def test_one_screen_failure_does_not_block_the_other(self):
+        devices = [
+            {'ip_address': '192.0.2.133', 'config': {'qrContent': 'test-qr'}},
+            {'ip_address': '192.0.2.134', 'config': {'qrContent': 'test-qr'}},
+        ]
+        display = DriverIntakeDisplay(self.sessions, devices, self.reasons)
+        display._http.post = Mock(side_effect=[Timeout(), Mock(status_code=200, json=lambda: {'result': 0})])
+        with self.assertLogs(level='WARNING'):
+            display.play_text('请扫码拍照')
+        self.assertEqual(display._http.post.call_count, 2)
+
     def test_result_dictionary_labels_resolve_without_assuming_ids(self):
         self.display.reason_names = {'different-id': '重量体积未达标'}
         self.display.after_submission(1, 'different-id')

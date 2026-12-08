@@ -95,7 +95,8 @@ def create_app() -> Flask:
     from app.db.dictionary import DBDictionary
     driver_intake = DriverIntake(shared_session, IMAGE_STORAGE_ROOT)
     lcd = DBDevice().getDevice('driver_intake_lcd')
-    intake_display = DriverIntakeDisplay(shared_session, lcd, DBDictionary().getAllNoPassTypes())
+    lcd_top = DBDevice().getDevice('driver_intake_lcd_top')
+    intake_display = DriverIntakeDisplay(shared_session, [lcd, lcd_top], DBDictionary().getAllNoPassTypes())
     intercom = DriverIntercom(lcd, load_intercom_settings(os.environ.get('DRIVER_INTERCOM_CONFIG_FILE')))
     app.extensions['driver_intake'] = driver_intake
     app.extensions['driver_intake_display'] = intake_display
