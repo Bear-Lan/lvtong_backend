@@ -17,6 +17,7 @@ from app.services.image_store import (
 from app.db.product import DBProduct
 from app.db.dictionary import DBDictionary
 from app.extensions.auth import login_required
+from app.devices.driver_intake_display import normalize_result_image
 
 inspection_api = Blueprint('inspection', __name__, url_prefix='/api/inspection')
 
@@ -305,8 +306,12 @@ def submit_inspection():
       5. 默认值填充 + 写库
     """
     body = request.get_json(silent=True)
-    if not body:
+    if not isinstance(body, dict) or not body:
         return fail(400, '请求数据不能为空')
+    try:
+        display_result_image = normalize_result_image(body.pop('display_result_image', None))
+    except ValueError as exc:
+        return fail(400, str(exc))
 
     from app.services.inspection_session import get_store, SessionConflict, broadcast
     session_store = get_store()
@@ -437,7 +442,7 @@ def submit_inspection():
 
         display = current_app.extensions.get('driver_intake_display')
         if display:
-            display.after_submission(body['result_status'], body.get('nopass_type'))
+            display.after_submission(body['result_status'], body.get('nopass_type'), display_result_image)
 
         return ok({'id': inspection_id}, '提交成功')
     else:

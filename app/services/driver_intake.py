@@ -43,7 +43,21 @@ def normalized_plate(plate):
 def finalize_binding(conn, doc, record_id):
     if not doc.get('intakeSelection'):
         return
+    selection = doc['intakeSelection']
+    if selection.get('version') == 2:
+        keys = {record_key(p['station_id'], p['uuid']) for p in selection.get('photos', [])
+                if photo_in_draft(doc['draft'], p)}
+        conn.execute(delete(bindings).where(bindings.c.session_id == doc['sessionId'],
+            bindings.c.submitted_id.is_(None), bindings.c.key.not_in(keys)))
     conn.execute(update(bindings).where(bindings.c.session_id == doc['sessionId']).values(submitted_id=record_id))
+
+
+def photo_in_draft(draft, photo):
+    url = photo['url']
+    if photo['kind'] == 'goods':
+        return url in draft.get('captureLists', {}).get('goods', []) or url == draft.get('captureThumbs', {}).get('goods')
+    slot = 'license' if photo['kind'] == 'license_main' else 'licenseGc'
+    return draft.get('licensePaths', {}).get(slot) in (url, photo.get('current_url', url))
 
 
 class IntakeClient:
@@ -124,8 +138,8 @@ class DriverIntake:
         p = self.photo_path(item, photo)
         return p.is_file() and p.stat().st_size == photo['size'] and hashlib.sha256(p.read_bytes()).hexdigest() == photo['sha256']
 
-    def materialize(self, item):
-        for photo in item['photos']:
+    def materialize(self, item, photos=None):
+        for photo in item['photos'] if photos is None else photos:
             if self.valid_photo(item, photo):
                 continue
             path = self.photo_path(item, photo)
@@ -154,6 +168,33 @@ class DriverIntake:
                         os.close(directory)
             finally:
                 temp.unlink(missing_ok=True)
+
+    def snapshot_photo(self, item, photo, session_id):
+        # A physical, immutable copy keeps adopted photos independent of the
+        # upload cache, including when the same phone uploads again.
+        raw = self.photo_path(item, photo).read_bytes()
+        if len(raw) != photo['size'] or hashlib.sha256(raw).hexdigest() != photo['sha256']:
+            raise ValueError('照片完整性校验失败')
+        session_key = hashlib.sha256(session_id.encode()).hexdigest()
+        folder = self.root / item['station_id'] / 'adopted' / session_key / item['uuid']
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / (photo['id'] + '-' + photo['sha256'] + '.jpg')
+        temp = folder / (uuid.uuid4().hex + '.part')
+        try:
+            with temp.open('wb') as output:
+                output.write(raw)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temp, target)
+            if os.name != 'nt':
+                directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+        finally:
+            temp.unlink(missing_ok=True)
+        return '/api/images/' + target.relative_to(self.sessions.image_root).as_posix()
 
     def validate_record(self, item):
         if not isinstance(item, dict) or item.get('station_id') != self.cfg['station_id']:
@@ -217,6 +258,8 @@ class DriverIntake:
                         raise ValueError('上传记录的原始内容发生变化')
                 if item['received_at'] >= lower:
                     self.materialize(item)
+                # Preserve original arrival order on late OCR updates/replays.
+                item['_local_order'] = old.get('_local_order', 0) if old else time.time_ns()
                 if old is None:
                     conn.execute(records.insert().values(key=key, station_id=station, uuid=item['uuid'], received_at=item['received_at'], payload=json.dumps(item, ensure_ascii=False)))
                 else:
@@ -253,109 +296,192 @@ class DriverIntake:
             raise KeyError('资料不存在或不属于本站')
         return json.loads(payload)
 
+    def selection_photos(self, doc):
+        selection = doc.get('intakeSelection') or {}
+        photos = selection.get('photos')
+        if photos is None and selection.get('uuid'):
+            # Pre-upgrade drafts reference immutable per-upload cache files.
+            # Keep these usable until their photos are replaced or canceled.
+            item = self.get(selection['uuid'])
+            photos = [{'uuid': item['uuid'], 'station_id': item['station_id'],
+                       'photo_id': p['id'], 'kind': p['kind'], 'url': self.photo_url(item, p), 'plate':item.get('plate', '')}
+                      for p in item['photos']]
+            context = doc['draft'].get('aiContext', {}).get('license', {})
+            for photo in photos:
+                before, after = ('inputSource', 'source') if photo['kind'] == 'license_main' else ('inputHangSource', 'hangSource')
+                if photo['kind'] != 'goods' and context.get(before) == photo['url'] and context.get(after):
+                    photo['current_url'] = context[after]
+        return [copy.deepcopy(p) for p in photos or [] if photo_in_draft(doc['draft'], p)]
+
     def candidates(self, query='', earlier=False, offset=0, limit=50):
         snap = self.sessions.snapshot()
         lower = snap.get('detectionStartedAt', int(time.time())) - self.cfg['window_seconds']
         scan = snap.get('draft', {}).get('passcode', {})
         plate = normalized_plate(scan.get('vehicleDisplayId') or snap.get('draft', {}).get('form', {}).get('plate'))
         with self.engine.connect() as conn:
-            stmt = select(records).where(records.c.station_id == self.cfg['station_id'])
-            if not earlier:
-                stmt = stmt.where(records.c.received_at >= lower)
-            rows = conn.execute(stmt).mappings().all()
+            rows = conn.execute(select(records).where(records.c.station_id == self.cfg['station_id'])).mappings().all()
             used = {r['key']: dict(r) for r in conn.execute(select(bindings)).mappings()}
             state = conn.execute(select(sync_state).where(sync_state.c.station_id == self.cfg['station_id'])).mappings().first()
-        items = []
+        # Collapse by phone before search/window/pagination. Late OCR must never
+        # make an earlier upload reappear as that phone's current record.
+        latest, by_id = {}, {}
+        def upload_order(item):
+            return item['received_at'], item.get('_local_order', 0), item['uuid']
         for row in rows:
             item = json.loads(row['payload'])
+            by_id[item['uuid']] = item
+            if item['phone'] not in latest or upload_order(item) > upload_order(latest[item['phone']]):
+                latest[item['phone']] = item
+        selected = self.selection_photos(snap)
+        for photo in selected:
+            photo['plate'] = by_id.get(photo['uuid'], {}).get('plate', photo.get('plate', ''))
+        selected_ids = {(p['uuid'], p['photo_id']) for p in selected}
+        selected_records = {p['uuid'] for p in selected}
+        items = []
+        for item in latest.values():
+            if not earlier and item['received_at'] < lower:
+                continue
             if query and not any(query.upper() in str(item.get(k, '')).upper() for k in ('uuid', 'plate', 'phone', 'trailer_plate')):
                 continue
             recognized = normalized_plate(item.get('plate'))
             item['recommendation'] = 'match' if plate and recognized == plate else 'mismatch' if plate and recognized else 'pending'
-            use = used.get(row['key'])
-            # Canceled/reset sessions release automatically; submitted history stays used.
-            item['usage'] = 'current' if use and use['session_id'] == snap['sessionId'] else 'used' if use and use['submitted_id'] is not None else 'available'
-            item['photos'] = [{**p, 'url': f"/api/driver-intake/records/{item['uuid']}/photos/{p['id']}"} for p in item['photos']]
+            use = used.get(record_key(item['station_id'], item['uuid']))
+            item['usage'] = 'current' if item['uuid'] in selected_records else 'used' if use and use['submitted_id'] is not None else 'available'
+            ordered_photos = sorted(item['photos'], key=lambda p: {'license_main':0, 'license_trailer':1, 'goods':2}[p['kind']])
+            item['photos'] = [{**p, 'url': f"/api/driver-intake/records/{item['uuid']}/photos/{p['id']}",
+                               'adopted': (item['uuid'], p['id']) in selected_ids} for p in ordered_photos]
+            item.pop('_local_order', None)
             items.append(item)
         items.sort(key=lambda x: ({'match': 0, 'pending': 1, 'mismatch': 2}[x['recommendation']], -x['received_at'], x['uuid']))
+        selection = {**snap['intakeSelection'], 'photos': selected} if selected else None
         return {'items': items[offset:offset+limit], 'total': len(items), 'sessionId': snap['sessionId'],
-            'revision': snap['revision'], 'phase': snap['phase'], 'selection': snap.get('intakeSelection'),
+            'revision': snap['revision'], 'phase': snap['phase'], 'selection': selection,
             'plate': plate, 'window_seconds': self.cfg['window_seconds'], 'window_start': lower,
             'enabled': self.cfg['enabled'], 'station_id': self.cfg['station_id'], 'sync': dict(state) if state else None}
 
     def associate(self, rid, session_id, revision, actor, replace=False, allow_mismatch=False):
+        return self._select(rid, None, bool(rid), session_id, revision, actor, replace, allow_mismatch)
+
+    def select_photo(self, rid, photo_id, adopted, session_id, revision, actor, allow_mismatch=False):
+        return self._select(rid, photo_id, adopted, session_id, revision, actor, True, allow_mismatch)
+
+    @staticmethod
+    def assert_revision(doc, session_id, revision):
+        if doc['phase'] != 'detecting' or doc['sessionId'] != session_id or doc['revision'] != revision:
+            raise SessionConflict('本次检测或版本已变化，请刷新后重新选择')
+
+    @staticmethod
+    def remove_photo(draft, photo):
+        url = photo['url']
+        thumbs = draft.setdefault('captureThumbs', {})
+        if photo['kind'] == 'goods':
+            goods = draft.setdefault('captureLists', {}).get('goods', [])
+            draft['captureLists']['goods'] = [p for p in goods if p != url]
+            if thumbs.get('goods') == url:
+                thumbs['goods'] = next(iter(draft['captureLists']['goods']), '')
+            present = bool(draft['captureLists']['goods'] or thumbs.get('goods'))
+            if not present:
+                draft.setdefault('manualPhotos', {})['goods'] = False
+        else:
+            paths = draft.setdefault('licensePaths', {})
+            slot = 'license' if photo['kind'] == 'license_main' else 'licenseGc'
+            if paths.get(slot) in (url, photo.get('current_url', url)):
+                removed_url = paths[slot]
+                old_stitched = paths.get('licenseStitched')
+                paths[slot] = ''
+                paths['licenseStitched'] = ''
+                if thumbs.get('license') in (url, removed_url, old_stitched):
+                    thumbs['license'] = paths.get('license') or paths.get('licenseGc') or ''
+            if not any(paths.get(k) for k in ('license', 'licenseGc', 'licenseStitched')) and not thumbs.get('license'):
+                draft.setdefault('manualPhotos', {})['license'] = False
+
+    def _select(self, rid, photo_id, adopted, session_id, revision, actor, replace, allow_mismatch):
+        self.assert_revision(self.sessions.snapshot(), session_id, revision)
         item = self.get(rid) if rid else None
-        if item:
-            self.materialize(item)  # Never hold the detection row lock over network I/O.
+        chosen = [p for p in item['photos'] if photo_id is None or p['id'] == photo_id] if item else []
+        if photo_id is not None and not chosen:
+            raise KeyError('照片不存在')
+        snapshots = []
+        if item and adopted:
+            self.materialize(item, chosen)  # Network I/O stays outside the session lock.
+            snapshots = [{'uuid': rid, 'station_id': item['station_id'], 'photo_id': p['id'],
+                          'kind': p['kind'], 'url': self.snapshot_photo(item, p, session_id), 'plate':item.get('plate', '')} for p in chosen]
         with self.sessions.transaction(include_connection=True) as (doc, conn):
-            if doc['phase'] != 'detecting' or doc['sessionId'] != session_id or doc['revision'] != revision:
-                raise SessionConflict('本次检测或版本已变化，请刷新后重新选择')
-            before_draft = copy.deepcopy(doc['draft'])
-            previous = doc.get('intakeSelection')
-            if item:
-                key = record_key(self.cfg['station_id'], rid)
+            self.assert_revision(doc, session_id, revision)
+            before = copy.deepcopy(doc['draft'])
+            draft = doc['draft']
+            previous = doc.get('intakeSelection') or {}
+            selected = self.selection_photos(doc)
+            if item and adopted:
+                use = conn.execute(select(bindings).where(bindings.c.key == record_key(item['station_id'], rid))).mappings().first()
+                if use and use['submitted_id'] is not None:
+                    raise SessionConflict('资料已用于已提交的检测')
+                current_plate = normalized_plate(draft.get('passcode', {}).get('vehicleDisplayId') or draft.get('form', {}).get('plate'))
+                if current_plate and item.get('plate') and normalized_plate(item['plate']) != current_plate and not allow_mismatch:
+                    raise SessionConflict('车牌与当前检测不一致，请核对后明确确认')
+                if photo_id is None:
+                    if not replace and (previous or draft.get('form', {}).get('phone') or
+                            any(draft.get('licensePaths', {}).get(k) for k in ('license', 'licenseGc')) or
+                            draft.get('captureLists', {}).get('goods') or draft.get('captureThumbs', {}).get('goods')):
+                        raise SessionConflict('当前已有手机号或照片，请确认替换对应资料')
+                    selected = []
+                    draft.setdefault('licensePaths', {}).update(license='', licenseGc='', licenseStitched='')
+                    draft.setdefault('captureLists', {})['goods'] = []
+                    draft.setdefault('captureThumbs', {}).update(license='', goods='')
+                for photo in snapshots:
+                    kind, url = photo['kind'], photo['url']
+                    if kind == 'goods':
+                        goods = draft.setdefault('captureLists', {}).setdefault('goods', [])
+                        existing_thumb = draft.setdefault('captureThumbs', {}).get('goods')
+                        if not goods and existing_thumb:
+                            goods.append(existing_thumb)
+                        if url not in goods:
+                            if len(goods) >= 100:
+                                raise ValueError('货物照最多100张，请先移除不需要的照片')
+                            goods.append(url)
+                        if not existing_thumb:
+                            draft['captureThumbs']['goods'] = goods[0]
+                        draft.setdefault('manualPhotos', {})['goods'] = True
+                    else:
+                        selected = [p for p in selected if p['kind'] != kind]
+                        paths = draft.setdefault('licensePaths', {})
+                        paths['license' if kind == 'license_main' else 'licenseGc'] = url
+                        paths['licenseStitched'] = ''
+                        draft.setdefault('captureThumbs', {})['license'] = paths.get('license') or paths.get('licenseGc') or ''
+                        draft.setdefault('manualPhotos', {})['license'] = True
+                    selected = [p for p in selected if (p['uuid'], p['photo_id']) != (rid, photo['photo_id'])]
+                    selected.append(photo)
+                # Canceling an adopted photo deliberately leaves this phone intact.
+                draft.setdefault('form', {})['phone'] = item['phone']
+                previous = {'uuid': rid, 'station_id': item['station_id'], 'phone': item['phone'],
+                    'plate': item.get('plate', ''), 'selectedBy': actor, 'selectedAt': int(time.time())}
+            else:
+                removing = [p for p in selected if rid is None or (p['uuid'] == rid and p['photo_id'] == photo_id)]
+                for photo in removing:
+                    self.remove_photo(draft, photo)
+                selected = [p for p in selected if p not in removing]
+            selected = [p for p in selected if photo_in_draft(draft, p)]
+            if selected:
+                doc['intakeSelection'] = {**previous, 'version': 2, 'photos': selected}
+            else:
+                doc.pop('intakeSelection', None)
+            # Bind only records whose adopted photos are still in this draft.
+            conn.execute(delete(bindings).where(bindings.c.session_id == session_id, bindings.c.submitted_id.is_(None)))
+            for station, selected_rid in {(p['station_id'], p['uuid']) for p in selected}:
+                key = record_key(station, selected_rid)
                 use = conn.execute(select(bindings).where(bindings.c.key == key)).mappings().first()
                 if use and use['submitted_id'] is not None:
                     raise SessionConflict('资料已用于已提交的检测')
-                current_plate = normalized_plate(doc.get('draft', {}).get('passcode', {}).get('vehicleDisplayId') or doc.get('draft', {}).get('form', {}).get('plate'))
-                if current_plate and item.get('plate') and normalized_plate(item['plate']) != current_plate and not allow_mismatch:
-                    raise SessionConflict('车牌与当前检测不一致，请核对后明确确认')
-                if previous and previous['uuid'] != rid and not replace:
-                    raise SessionConflict('当前检测已有资料，请明确选择更换')
-                # Use an explicit overwrite decision if any target field/photo exists.
-                draft = doc['draft']
-                if not replace and (draft.get('form', {}).get('phone') or any(draft.get('licensePaths', {}).get(k) for k in ('license', 'licenseGc')) or draft.get('captureLists', {}).get('goods') or draft.get('captureThumbs', {}).get('goods')):
-                    raise SessionConflict('当前已有手机号或照片，请确认替换对应资料')
                 if use:
                     conn.execute(delete(bindings).where(bindings.c.key == key))
                 conn.execute(bindings.insert().values(key=key, session_id=session_id, actor=actor))
-            if previous and (not item or previous['uuid'] != rid):
-                conn.execute(delete(bindings).where(bindings.c.key == record_key(self.cfg['station_id'], previous['uuid']), bindings.c.submitted_id.is_(None)))
-            if item:
-                # Save pre-import values for a reversible unlink. A replacement
-                # retains the original baseline, rather than the previous import.
-                baseline = previous.get('baseline') if previous else None
-                fields = [('form', 'phone'), ('licensePaths', 'license'), ('licensePaths', 'licenseGc'),
-                          ('licensePaths', 'licenseStitched'), ('captureThumbs', 'license'), ('captureThumbs', 'goods'), ('captureLists', 'goods'),
-                          ('manualPhotos', 'license'), ('manualPhotos', 'goods')]
-                if baseline is None:
-                    baseline = {a+'.'+b: copy.deepcopy(doc['draft'].get(a, {}).get(b)) for a,b in fields}
-                main = next(p for p in item['photos'] if p['kind'] == 'license_main')
-                trailer = next((p for p in item['photos'] if p['kind'] == 'license_trailer'), None)
-                goods = [self.photo_url(item,p) for p in item['photos'] if p['kind'] == 'goods']
-                values = {'form.phone': item['phone'], 'licensePaths.license': self.photo_url(item,main),
-                    'licensePaths.licenseGc': self.photo_url(item,trailer) if trailer else '',
-                    'licensePaths.licenseStitched': '', 'captureThumbs.license': self.photo_url(item,main),
-                    'captureThumbs.goods': goods[0], 'captureLists.goods': goods,
-                    'manualPhotos.license': True, 'manualPhotos.goods': True}
-                for field, val in values.items():
-                    a,b = field.split('.')
-                    doc['draft'].setdefault(a,{})[b] = val
-                doc['intakeSelection'] = {'uuid': rid, 'station_id': self.cfg['station_id'], 'phone': item['phone'],
-                    'plate': item.get('plate', ''), 'selectedBy': actor, 'selectedAt': int(time.time()), 'baseline': baseline, 'imported': values}
-            else:
-                # Preserve subsequent human changes; only undo untouched imported values.
-                if previous:
-                    for field, imported in previous.get('imported', {}).items():
-                        a,b = field.split('.')
-                        container = doc['draft'].setdefault(a,{})
-                        if a == 'manualPhotos':
-                            related = ['licensePaths.license', 'licensePaths.licenseGc', 'licensePaths.licenseStitched', 'captureThumbs.license'] if b == 'license' else ['captureThumbs.goods', 'captureLists.goods']
-                            if any(before_draft.get(x.split('.')[0], {}).get(x.split('.')[1]) != previous['imported'].get(x) for x in related):
-                                continue
-                        if container.get(b) == imported:
-                            old = previous.get('baseline', {}).get(field)
-                            # Explicit empty values also clear clients that merge
-                            # partial form/image maps when applying shared drafts.
-                            container[b] = old if old is not None else ([] if a == 'captureLists' else False if a == 'manualPhotos' else '')
-                doc.pop('intakeSelection', None)
             self.sessions._touch(doc, actor)
-            # Protect every modified draft path from stale PC/Pad edits.
-            for a in ('form', 'licensePaths', 'captureThumbs', 'captureLists', 'manualPhotos'):
-                for b in set(before_draft.get(a, {})) | set(doc['draft'].get(a, {})):
-                    doc['_versions'][a+'.'+b] = doc['revision']
+            for group in ('form', 'licensePaths', 'captureThumbs', 'captureLists', 'manualPhotos'):
+                for field in set(before.get(group, {})) | set(draft.get(group, {})):
+                    if before.get(group, {}).get(field) != draft.get(group, {}).get(field):
+                        doc['_versions'][group+'.'+field] = doc['revision']
             conn.execute(audit.insert().values(id=str(uuid.uuid4()), session_id=session_id,
-                payload=json.dumps({'action': 'associate' if item else 'unlink', 'uuid': rid,
-                    'previous_uuid': previous['uuid'] if previous else None, 'actor': actor,
-                    'allow_mismatch': allow_mismatch, 'replace': replace, 'at': int(time.time())})))
+                payload=json.dumps({'action': 'adopt' if adopted else 'remove', 'uuid': rid,
+                    'photo_id': photo_id, 'actor': actor, 'allow_mismatch': allow_mismatch,
+                    'replace': replace, 'at': int(time.time())})))
         return self.sessions.snapshot()

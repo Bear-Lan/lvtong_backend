@@ -17,6 +17,7 @@ import uuid
 
 DURATION = 6.0
 LIMIT = 15.0
+LIVE_FRESH_SECONDS = 2.0
 # 现场确认：先分别开上下内锁，再以同一包开启两个光源。
 START_GROUPS = (('xrayinlockup=true',), ('xrayinlockdown=true',),
                 ('xraysourceup=true', 'xraysourcedown=true'))
@@ -86,6 +87,7 @@ class RadiationDetection:
         self._stop_sent = set()
         self._abort = ''
         self._latest = None
+        self._latest_at = None
         self._opening_commands = ()
 
     def _save(self):
@@ -134,10 +136,10 @@ class RadiationDetection:
                 raise ValueError('请先确认栏杆已落下且反馈正常')
             if data.get('urgentStopStatus') is not False or not self._idle():
                 raise ValueError('请在无预约、无车辆检测且无急停的空闲状态下检测辐射值')
-            self._started = self._clock()
+            self._started = 0.0
             self._state = {'runId': uuid.uuid4().hex, 'revision': self._state['revision'] + 1,
-                           'active': True, 'phase': 'measuring',
-                           'startedAt': int(self._wall() * 1000), 'finishedAt': None,
+                           'active': True, 'phase': 'starting',
+                           'startedAt': None, 'finishedAt': None,
                            'samples': [], 'error': '', 'result': None, 'stopAttempts': 0,
                            'bothSourcesOn': False, 'bothSourcesOff': False}
             self._stop_after = self._stop_issued = None
@@ -145,7 +147,7 @@ class RadiationDetection:
             self._stop_sent = set()
             self._abort = ''
             self._wake.clear()
-            # 写入持久化待关闭标记失败时禁止开光；先启动计时，再发送开启。
+            # 先建立持久化停机保护，六秒采样从双光源开启命令发送成功后开始。
             try:
                 self._save()
                 self._launch()
@@ -153,12 +155,10 @@ class RadiationDetection:
                 self._state.update(active=False, phase='failed', error='无法建立检测停机保护，未开启光源')
                 raise ValueError(self._state['error'])
             for commands in START_GROUPS:
-                # 内锁发送失败、耗尽六秒期限或现场条件变化时，禁止继续开光。
+                # 内锁发送失败或现场条件变化时，禁止继续开光。
                 try:
-                    if self._state['phase'] != 'measuring':
+                    if self._state['phase'] != 'starting':
                         break
-                    if self._clock() - self._started >= DURATION:
-                        raise ValueError('启动已超过六秒期限，正在停止两个光源')
                     data = self._plc()
                     if (_source_feedback(data) != [False, False] or _gate_lowered(data) is not True
                             or data.get('urgentStopStatus') is not False or not self._idle()):
@@ -173,9 +173,15 @@ class RadiationDetection:
                     break
                 finally:
                     self._opening_commands = ()
-            # 即便开启请求在发送期间耗尽期限，也不等待下一轮看门狗才停机。
-            if self._state['phase'] == 'measuring' and self._clock() - self._started >= DURATION:
-                self._stop_locked()
+            if self._state['phase'] == 'starting':
+                self._started = self._clock()
+                self._state.update(phase='measuring', startedAt=int(self._wall() * 1000))
+                self._state['revision'] += 1
+                try:
+                    self._save()
+                except Exception:
+                    self._abort = '检测状态保存失败，正在停止两个光源'
+                    self._stop_locked()
             return self._snapshot()
 
     def record(self, value):
@@ -183,15 +189,17 @@ class RadiationDetection:
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
                 return
             self._latest = {'value': value, 'receivedAt': int(self._wall() * 1000)}
-            elapsed = self._clock() - self._started
-            if self._state['phase'] == 'measuring' and self._state['active'] and 0 <= elapsed <= DURATION:
-                self._state['samples'].append({'time': round(elapsed, 3), 'value': value})
-                self._state['revision'] += 1
+            self._latest_at = self._clock()
+            if self._state['phase'] == 'measuring' and self._state['active']:
+                elapsed = self._clock() - self._started
+                if 0 <= elapsed <= DURATION:
+                    self._state['samples'].append({'time': round(elapsed, 3), 'value': value})
+                    self._state['revision'] += 1
 
     def stop(self, run_id, reason='检测已提前停止'):
         with self._lock:
             if self._state['active'] and run_id == self._state['runId']:
-                if self._state['phase'] == 'measuring':
+                if self._state['phase'] in ('starting', 'measuring'):
                     self._abort = reason
                 self._stop_locked()
                 self._wake.set()
@@ -249,14 +257,11 @@ class RadiationDetection:
                 if (sources == [False, False] and data.get('receivedAt', 0) > self._stop_after
                         and len(self._stop_sent) == len(STOP_COMMANDS)):
                     samples = self._state['samples']
-                    enough = (len(samples) >= 2 and samples[0]['time'] <= 1.5
-                              and samples[-1]['time'] >= DURATION - 1
-                              and self._state['bothSourcesOn'])
                     if self._abort:
                         phase, result = 'cancelled', None
-                    elif not enough:
+                    elif not samples:
                         phase, result = 'failed', None
-                        self._state['error'] = '辐射数据不足，无法判定结果'
+                        self._state['error'] = '未收到辐射读数，无法判定结果'
                     else:
                         phase = 'completed'
                         self._state['error'] = ''
@@ -295,10 +300,15 @@ class RadiationDetection:
     def _snapshot(self):
         state = copy.deepcopy(self._state)
         data = self._plc()
+        latest = copy.deepcopy(self._latest)
+        if latest is not None:
+            # 浏览器与设备服务器可能未对时，新鲜度只按本进程收包经过时长计算。
+            age = max(0.0, self._clock() - self._latest_at)
+            latest.update(ageSeconds=round(age, 3), fresh=age <= LIVE_FRESH_SECONDS)
         state.update(durationSeconds=DURATION, threshold=LIMIT, unit='μSv/h',
                      elapsedSeconds=round(min(DURATION, max(0, (self._stop_issued if self._stop_issued is not None else self._clock()) - self._started)), 2)
-                     if state['startedAt'] else 0,
-                     latest=copy.deepcopy(self._latest), sources=_source_feedback(data),
+                     if state['startedAt'] is not None else 0,
+                     latest=latest, sources=_source_feedback(data),
                      gateLowered=_gate_lowered(data))
         return state
 
@@ -317,8 +327,7 @@ class RadiationDetection:
                     enabling = raw.split('&')[0] == 'true'
                     hazard = ((key.startswith(('xray', 'boombarrier')) and enabling)
                               or (key.startswith(('interlock', 'xrayinlock')) and raw == 'false'))
-                    own_start = (token == self._state['runId'] and self._state['phase'] == 'measuring'
-                                 and self._clock() - self._started < DURATION
+                    own_start = (token == self._state['runId'] and self._state['phase'] == 'starting'
                                  and tuple(commands) == self._opening_commands)
                     if hazard and not own_start:
                         allowed = False

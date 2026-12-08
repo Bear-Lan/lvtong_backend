@@ -15,7 +15,7 @@ from requests import Timeout
 from app.api.driver_intake import intake_api
 from app.api.driver_intercom import board_events_api, intercom_api
 from app.api.inspection import inspection_api
-from app.devices.driver_intake_display import DEFAULT_LINES, PROMPTS, DriverIntakeDisplay
+from app.devices.driver_intake_display import DEFAULT_LINES, PROMPTS, DriverIntakeDisplay, normalize_result_image
 from app.devices.driver_intercom import DriverIntercom
 from app.devices.driver_rtc import DriverRtc, RtcConfigurationError
 from app.extensions.auth import create_token
@@ -111,30 +111,33 @@ class DriverBoardTests(unittest.TestCase):
         self.display._http.post.side_effect = Timeout
         self.assertEqual(self.web.post(url, headers=self.headers, json={'id': 5}).status_code, 502)
 
-    def test_results_show_without_qr_and_restore_default_after_timeout(self):
-        cases = [(None, 0, PROMPTS[6], ('查验合格', '免费通行'))]
-        cases.extend((int(row['code']), 1, row['value'], (row['value'], '付费通行'))
+    def test_results_replace_qr_and_restore_default_after_ten_seconds(self):
+        cases = [(None, 0, '检验合格，请通行')]
+        cases.extend((int(row['code']), 1, '检验不合格，请缴费通行')
                      for row in self.reasons)
-        for code, result, text, lines in cases:
+        for code, result, text in cases:
             with self.subTest(code=code), patch('app.devices.driver_intake_display.time.monotonic') as now:
                 self.display._http.post.reset_mock()
                 now.return_value = 100
-                self.display.after_submission(result, code)
+                self.display.after_submission(result, code, 'result-screenshot-base64')
                 screen, voice = self.display._http.post.call_args_list
                 info = screen.kwargs['json']['info']
-                self.assertEqual(info['qrcode'], '')
-                self.assertEqual((info['line1'], info['line2']), lines)
+                self.assertEqual(info['qrcode'], 'result-screenshot-base64')
+                self.assertEqual(info['picUrl'], '')
+                self.assertEqual(info['timeout'], 10)
+                self.assertEqual((info['line1'], info['line2']), (text, ''))
                 self.assertEqual(voice.kwargs['json'], {'soundText': text})
+                now.return_value = 109.99
                 self.display.refresh()
                 self.assertEqual(self.display._http.post.call_count, 2)
-                now.return_value = 115
+                now.return_value = 110
                 self.display.refresh()
                 self.assertEqual(self.display._http.post.call_args.kwargs['json']['info']['line1'], DEFAULT_LINES[0])
+                self.assertEqual(self.display._http.post.call_args.kwargs['json']['info']['qrcode'], self.display.qr_content)
         self.display._http.post.reset_mock()
-        with self.assertLogs(level='WARNING'):
-            self.display.after_submission(1, 'missing-code')
+        self.display.after_submission(1, 'missing-code')
         self.assertEqual(self.display._http.post.call_count, 2)
-        self.assertEqual(self.display._http.post.call_args.kwargs['json'], {'soundText': '查验不合格'})
+        self.assertEqual(self.display._http.post.call_args.kwargs['json'], {'soundText': '检验不合格，请缴费通行'})
 
     def test_free_text_uses_complete_sound_text_and_step_two_is_absent(self):
         path = '/api/driver-intake/voice-prompts'
@@ -144,6 +147,65 @@ class DriverBoardTests(unittest.TestCase):
         self.assertNotIn(2, self.display.prompts)
         for value in ('', ' ', 'a' * 501, '文字\n换行', None, 12):
             self.assertEqual(self.web.post(path, headers=self.headers, json={'text': value}).status_code, 400)
+
+    def test_retake_displays_and_speaks_current_photo_type_without_early_refresh(self):
+        path = '/api/driver-intake/retake'
+        self.assertEqual(self.web.post(path, json={'kind': 'goods'}).status_code, 401)
+        cases = {
+            'license_main': '行驶证不清晰，请重新拍照',
+            'license_trailer': '挂车证不清晰，请重新拍照',
+            'goods': '货物照不清晰，请重新拍照',
+        }
+        self.display.default_lines = ('自定义标题', '自定义扫码说明')
+        for kind, text in cases.items():
+            with self.subTest(kind=kind), patch('app.devices.driver_intake_display.time.monotonic') as now:
+                self.display._http.post.reset_mock()
+                now.return_value = 100
+                response = self.web.post(path, headers=self.headers, json={'kind': kind})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json['data']['text'], text)
+                screen, voice = self.display._http.post.call_args_list
+                self.assertEqual(screen.args[0], self.display.url)
+                info = screen.kwargs['json']['info']
+                self.assertEqual(info, {'line1': text, 'line2': '自定义扫码说明',
+                    'line3': '', 'line4': '', 'qrcode': self.display.qr_content,
+                    'picUrl': '', 'audio': '', 'timeout': 60})
+                self.assertTrue(voice.args[0].endswith('/playText'))
+                self.assertEqual(voice.kwargs['json'], {'soundText': text})
+                now.return_value = 159
+                self.display.refresh()
+                self.assertEqual(self.display._http.post.call_count, 2)
+                now.return_value = 160
+                self.display.refresh()
+                self.assertEqual(self.display._http.post.call_args.kwargs['json']['info']['line1'], '自定义标题')
+        self.sessions.snapshot.assert_not_called()
+
+    def test_retake_rejects_invalid_types_and_unconfigured_board(self):
+        path = '/api/driver-intake/retake'
+        for body in (None, [], {}, {'kind': []}, {'kind': None}, {'kind': 'unknown'},
+                     {'kind': 'goods', 'text': '不能覆盖提示'}):
+            with self.subTest(body=body):
+                self.assertEqual(self.web.post(path, headers=self.headers, json=body).status_code, 400)
+        self.display._http.post.assert_not_called()
+        self.display.url = ''
+        self.assertEqual(self.web.post(path, headers=self.headers, json={'kind': 'goods'}).status_code, 503)
+
+    def test_retake_attempts_screen_and_voice_and_reports_partial_failure(self):
+        path = '/api/driver-intake/retake'
+        ok = Mock(status_code=200, json=lambda: {'result': 0})
+        for responses, error in (([Timeout(), ok], '屏幕文字更新失败'),
+                                 ([ok, Timeout()], '语音提示发送失败'),
+                                 ([Timeout(), Timeout()], '屏幕文字更新失败')):
+            with self.subTest(error=error):
+                self.display._next_refresh = 0
+                self.display._http.post.reset_mock()
+                self.display._http.post.side_effect = responses
+                response = self.web.post(path, headers=self.headers, json={'kind': 'goods'})
+                self.assertEqual(response.status_code, 502)
+                self.assertIn(error, response.json['message'])
+                self.assertEqual(self.display._http.post.call_count, 2)
+                if isinstance(responses[0], Timeout):
+                    self.assertEqual(self.display._next_refresh, 0)
 
     def test_bundled_mini_program_code_is_sent_as_original_image_base64(self):
         device = {'ip_address': '192.0.2.131', 'port': 7788,
@@ -185,19 +247,21 @@ class DriverBoardTests(unittest.TestCase):
             display.play_text('请扫码拍照')
         self.assertEqual(display._http.post.call_count, 2)
 
-    def test_result_dictionary_labels_resolve_without_assuming_ids(self):
+    def test_result_uses_fixed_payment_prompt_for_all_reasons(self):
         self.display.reason_names = {'different-id': '重量体积未达标'}
         self.display.after_submission(1, 'different-id')
-        self.assertEqual(self.display._http.post.call_args.kwargs['json'], {'soundText': '重量体积未达标'})
+        self.assertEqual(self.display._http.post.call_args.kwargs['json'], {'soundText': '检验不合格，请缴费通行'})
 
-    def test_legacy_result_prompt_config_cannot_override_reason_text(self):
+    def test_legacy_result_prompt_config_cannot_override_result_text(self):
         device = {'ip_address': '192.0.2.131',
                   'config': {'qrContent': 'test-qr', 'resultPrompts': {'33': 7},
-                             'voicePrompts': {'7': '车辆超重 付费通行'}}}
+                             'voicePrompts': {'6': '旧的合格提示', '7': '车辆超重 付费通行'}}}
         display = DriverIntakeDisplay(Mock(), device, self.reasons)
         display._post = Mock()
         display._show_result(1, '33')
-        self.assertEqual(display._post.call_args.args[1], {'soundText': '车货总质量超限；'})
+        self.assertEqual(display._post.call_args.args[1], {'soundText': '检验不合格，请缴费通行'})
+        display._show_result(0, '')
+        self.assertEqual(display._post.call_args.args[1], {'soundText': '检验合格，请通行'})
         self.assertEqual(set(display.prompts), {1, 3, 4, 5, 6})
 
     def test_display_accepts_both_reply_formats_and_rejects_invalid_codes(self):
@@ -223,7 +287,57 @@ class DriverBoardTests(unittest.TestCase):
             self.assertEqual(self.web.post('/api/inspection/submit', headers=self.headers, json=payload).json['code'], 500)
             self.display.after_submission.assert_not_called()
             self.assertEqual(self.web.post('/api/inspection/submit', headers=self.headers, json=payload).json['code'], 0)
-            self.display.after_submission.assert_called_once_with(1, 33)
+            self.display.after_submission.assert_called_once_with(1, 33, '')
+
+    def test_result_image_is_validated_before_write_and_not_inserted_into_record(self):
+        path = '/api/inspection/submit'
+        self.display.after_submission = Mock()
+        db = Mock()
+        db.findRecentDuplicateId.return_value = None
+        db.addInspection.return_value = 123
+        jpeg = base64.b64encode(b'\xff\xd8\xff\xe0test-image\xff\xd9').decode()
+        with (patch('app.api.inspection.DBVehicle', return_value=db),
+              patch('app.db.user.DBUser'),
+              patch('app.services.inspection_session.get_store', return_value=None)):
+            for image in (12, [], 'http://example.invalid/pic.jpg', 'data:image/jpeg;base64,invalid',
+                          'data:image/jpeg;base64,' + 'a' * 2_000_100,
+                          'data:image/jpeg;base64,' + base64.b64encode(b'not-an-image').decode()):
+                with self.subTest(image_type=type(image).__name__):
+                    result = self.web.post(path, headers=self.headers, json={
+                        'plate_number': 'TEST-BOARD', 'display_result_image': image})
+                    self.assertEqual(result.status_code, 400)
+            db.addInspection.assert_not_called()
+            self.display.after_submission.assert_not_called()
+            result = self.web.post(path, headers=self.headers, json={'plate_number': 'TEST-BOARD',
+                'result_status': 0, 'display_result_image': 'data:image/jpeg;base64,' + jpeg})
+            self.assertEqual(result.json['code'], 0)
+            self.display.after_submission.assert_called_once_with(0, None, jpeg)
+            self.assertNotIn('display_result_image', db.addInspection.call_args.args[0])
+        self.assertEqual(normalize_result_image(None), '')
+
+    def test_submitted_result_preempts_retake_then_restores_idle(self):
+        with patch('app.devices.driver_intake_display.time.monotonic') as now:
+            now.return_value = 100
+            self.display.request_retake('goods')
+            self.display._http.post.reset_mock()
+            now.return_value = 105
+            self.display.after_submission(0, None, 'result-image')
+            now.return_value = 114.99
+            self.display.refresh()
+            self.assertEqual(self.display._http.post.call_count, 2)
+            now.return_value = 115
+            self.display.refresh()
+            info = self.display._http.post.call_args.kwargs['json']['info']
+            self.assertEqual(info['line1'], DEFAULT_LINES[0])
+            self.assertEqual(info['qrcode'], self.display.qr_content)
+
+    def test_refresh_loop_wakes_at_result_expiry(self):
+        self.display._stopped = Mock()
+        self.display._stopped.is_set.side_effect = [False, True]
+        self.display._result_until = self.display._next_refresh = 110
+        with patch('app.devices.driver_intake_display.time.monotonic', return_value=109):
+            self.display._run()
+        self.display._stopped.wait.assert_called_once_with(1)
 
     def test_duplicate_submission_does_not_repeat_result_announcement(self):
         self.display.after_submission = Mock()

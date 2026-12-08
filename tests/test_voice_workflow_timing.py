@@ -118,7 +118,7 @@ class VoiceWorkflowTimingTest(unittest.TestCase):
         self.actions.assert_not_called()
         self.assertEqual(self.messages, [])
 
-    def test_no_idle_announcement_without_varmc_or_during_detection_before_light_fall(self):
+    def test_no_idle_announcement_without_varmc_or_during_detection(self):
         self.lane.on_reset_to_idle()
         booking.set_booking_state(is_detection=True, check_step=1)
         self.lane.on_varmc({'timestamp': 1, 'value': 1.23})
@@ -150,26 +150,23 @@ class VoiceWorkflowTimingTest(unittest.TestCase):
         self.assertEqual(positions, [(30.0, 1, 1), (0.0, 0, 0)])
         self.assertEqual(self.messages, self.expected(1))
 
-    def test_light_fall_rearms_voice_without_resetting_detection_or_triggering_devices(self):
-        led_sent = threading.Event()
-        self.actions.side_effect = lambda *args: (led_sent.set() or True)
+    def test_light_fall_keeps_voice_paused_and_records_detection_time(self):
         booking.set_booking_state(is_detection=True, check_step=1)
+        self.lane.stop_idle_loop()
         # 光幕上升沿已发生；仅模拟真实的下降沿，避免发起任何检测动作。
         self.lane._prev_light = True
         self.lane.on_varmc({'timestamp': 1, 'value': 1.23})
         self.assertEqual(self.messages, [])
         self.lane.on_plc_status({'lightScreenStatus': False})
-        self.wait_messages(2)
         self.assertTrue(booking.get_booking_state()['is_detection'])
         self.assertEqual(booking.get_booking_state()['check_step'], 1)
+        self.assertTrue(booking.get_booking_state()['closelightscreen_time'])
         self.assertFalse(self.lane._is_system_idle_unlocked())
-        self.assertTrue(self.lane._can_voice1_unlocked())
-        self.assertTrue(led_sent.wait(1))
-        self.assertEqual([c.args for c in self.actions.call_args_list], [('led_001', 'set_step1')])
-        # 后续预约/受理沿用原停止入口，不受旧光幕恢复状态影响。
-        self.lane.stop_idle_loop()
+        self.assertFalse(self.lane._can_voice1_unlocked())
         self.lane.on_varmc({'timestamp': 2, 'value': 1.24})
         self.assertFalse(self.lane._idle_looping)
+        self.assertEqual(self.messages, [])
+        self.actions.assert_not_called()
 
     def test_initial_zero_and_missing_light_field_do_not_rearm_detection(self):
         booking.set_booking_state(is_detection=True, check_step=1)
@@ -177,28 +174,36 @@ class VoiceWorkflowTimingTest(unittest.TestCase):
         self.lane.on_plc_status({'lightScreenStatus': False})
         self.lane._prev_light = True
         self.lane.on_plc_status({'frontVoiceAnnounceStatus': False})
-        self.assertFalse(self.lane._voice_idle_rearmed)
+        self.assertFalse(self.lane._can_voice1_unlocked())
         self.assertEqual(self.messages, [])
 
-    def test_light_fall_without_varmc_waits_for_next_valid_signal(self):
+    def test_light_fall_and_new_varmc_stay_paused_until_reset_to_idle(self):
         booking.set_booking_state(is_detection=True, check_step=1)
+        self.lane.stop_idle_loop()
         self.lane._prev_light = True
         self.lane.on_plc_status({'lightScreenStatus': False})
         self.assertEqual(self.messages, [])
         self.lane.on_varmc({'timestamp': 1, 'value': 1.23})
+        self.assertEqual(self.messages, [])
+        # 业务仍在检测中时，恢复入口同样不能启动招揽。
+        self.lane.on_reset_to_idle()
+        self.assertEqual(self.messages, [])
+        booking.set_booking_state(is_detection=False, check_step=0)
+        self.lane.on_reset_to_idle()
         self.wait_messages(2)
 
-    def test_detection_open_and_ui_press_have_no_actions_even_after_voice_rearms(self):
+    def test_detection_open_and_ui_press_have_no_actions_after_light_fall(self):
         from app.extensions.auth import create_token
         booking.set_booking_state(is_detection=True, check_step=3)
-        self.lane._voice_idle_rearmed = True
+        self.lane._prev_light = True
+        self.lane.on_plc_status({'lightScreenStatus': False})
         with patch.object(booking.DeviceManager, 'health_check_all') as health:
             response = self.client.post('/api/booking/open', headers={
                 'Authorization': 'Bearer ' + create_token({'username': 'operator'})})
         self.assertEqual(response.status_code, 409)
         health.assert_not_called()
         self.assertTrue(self.client.post('/api/booking/btn-press', json={'source': 'ui'}).json['data']['ignored'])
-        self.assertTrue(self.lane._voice_idle_rearmed)
+        self.assertFalse(self.lane._can_voice1_unlocked())
         self.assertFalse(booking.get_booking_state()['btn_prebook_state'])
         self.actions.assert_not_called()
         self.assertEqual(self.messages, [])
