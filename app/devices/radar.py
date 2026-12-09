@@ -81,6 +81,7 @@ class RadarReader(DeviceBase):
         self._radiometer_callback: Callable[[float], Any] | None = None
         self._last_plc_sig: tuple | None = None
         self._last_plc_emit_time = 0.0
+        self._last_gate_feedback = None
         self._transport = 'multicast'
         self._iface_ip = '0.0.0.0'
 
@@ -361,6 +362,19 @@ class RadarReader(DeviceBase):
     def _emit_plc(self, parsed: dict) -> None:
         if not self._plc_status_callback or parsed is None:
             return
+        if type(parsed.get('stickDownStatus')) is bool:
+            gate_online = next((row.get('online') for row in parsed.get('sensors', [])
+                                if row.get('bit') == 6), None)
+            gate_feedback = (parsed['stickDownStatus'], gate_online)
+            if gate_feedback != self._last_gate_feedback:
+                self._last_gate_feedback = gate_feedback
+                print(
+                    f"[GATE-FEEDBACK] bit6={int(gate_feedback[0])} online={gate_online} "
+                    f"stateRaw={parsed.get('stateRaw')} onlineRaw={parsed.get('onlineRaw')} "
+                    f"protocol={parsed.get('protocol')} "
+                    f"reported={'raised' if gate_feedback[0] else 'lowered'}",
+                    flush=True,
+                )
         # DEVICE 心跳很密：相同寄存器不重复推 WS
         sig = (parsed.get('protocol'), parsed.get('raw'), parsed.get('cmdRaw'))
         now = time.monotonic()
