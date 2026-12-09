@@ -226,10 +226,12 @@ class DriverBoardTests(unittest.TestCase):
         ]
         display = DriverIntakeDisplay(self.sessions, devices, self.reasons)
         display._http.post = Mock(return_value=Mock(status_code=200, json=lambda: {'result': {'code': 0}}))
+        for session in display._screen_http.values():
+            session.post = display._http.post
         display._send(('第一行', '第二行'), 60)
         display.play_text('请扫码拍照')
         calls = display._http.post.call_args_list
-        self.assertEqual([call.args[0] for call in calls], [
+        self.assertCountEqual([call.args[0] for call in calls], [
             'http://192.0.2.133:7788/display', 'http://192.0.2.134:7788/display',
             'http://192.0.2.133:7788/playText', 'http://192.0.2.134:7788/playText',
         ])
@@ -243,6 +245,8 @@ class DriverBoardTests(unittest.TestCase):
         ]
         display = DriverIntakeDisplay(self.sessions, devices, self.reasons)
         display._http.post = Mock(side_effect=[Timeout(), Mock(status_code=200, json=lambda: {'result': 0})])
+        for session in display._screen_http.values():
+            session.post = display._http.post
         with self.assertLogs(level='WARNING'):
             display.play_text('请扫码拍照')
         self.assertEqual(display._http.post.call_count, 2)

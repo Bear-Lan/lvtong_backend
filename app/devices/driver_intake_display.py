@@ -5,6 +5,8 @@ import math
 import re
 import threading
 import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -15,6 +17,7 @@ from app.services.system_config import value
 
 
 logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
 DEFAULT_LINES = ('绿通车辆资料上传', '请扫码提交查验资料')
 DEFAULT_TIMEOUT = 60
 RESULT_TIMEOUT = 10
@@ -97,6 +100,13 @@ class DriverIntakeDisplay:
         self.arrival_distance = (value('scheduler.workflow', {}) or {}).get('lcdArrivalDistanceMeters', 10)
         self._http = requests.Session()
         self._http.trust_env = False  # 控制板请求直接走现场网络。
+        # 每个屏幕独立连接池，避免并发修改同一个 Session 的状态。
+        self._screen_http = {}
+        for url in self.urls[1:]:
+            session = requests.Session()
+            session.trust_env = False
+            parts = urlsplit(url)
+            self._screen_http[(parts.scheme, parts.netloc)] = session
         self._lock = threading.Lock()
         self._next_refresh = 0.0
         self._result_until = 0.0
@@ -133,7 +143,9 @@ class DriverIntakeDisplay:
     def _post(self, url, body):
         response = None
         try:
-            response = self._http.post(url, json=body, timeout=(2, 2), allow_redirects=False)
+            parts = urlsplit(url)
+            http = self._screen_http.get((parts.scheme, parts.netloc), self._http)
+            response = http.post(url, json=body, timeout=(2, 2), allow_redirects=False)
             if response.status_code != 200:
                 raise DisplayUnavailable('显示屏未返回成功回执，请稍后重试')
             reply = response.json()
@@ -150,16 +162,31 @@ class DriverIntakeDisplay:
             raise DisplayUnavailable('显示屏未接受提示，请稍后重试')
 
     def _post_all(self, path, body):
-        """向上下屏同步下发；单屏异常不阻止另一屏，均失败才返回错误。"""
-        failures = []
-        for display_url in self.urls:
+        """同批并发下发，不等待一屏回执才启动另一屏；不重试播放命令。"""
+        batch = uuid.uuid4().hex[:12]
+        started = time.monotonic()
+
+        def send(display_url):
             parts = urlsplit(display_url)
+            sent = time.monotonic()
+            logger.info('LCD batch=%s host=%s path=%s start offset_ms=%.1f',
+                        batch, parts.hostname, path, (sent - started) * 1000)
             try:
                 self._post(urlunsplit(parts._replace(path=path)), body)
             except DisplayUnavailable as exc:
-                failures.append(exc)
-                logger.warning('司机资料屏 %s 下发失败：%s', parts.hostname, exc)
-        if failures and len(failures) == len(self.urls):
+                logger.warning('LCD batch=%s host=%s path=%s failed elapsed_ms=%.1f: %s',
+                               batch, parts.hostname, path, (time.monotonic() - sent) * 1000, exc)
+                return False
+            logger.info('LCD batch=%s host=%s path=%s acknowledged elapsed_ms=%.1f',
+                        batch, parts.hostname, path, (time.monotonic() - sent) * 1000)
+            return True
+
+        if len(self.urls) > 1:
+            with ThreadPoolExecutor(max_workers=len(self.urls), thread_name_prefix='lcd-send') as pool:
+                results = list(pool.map(send, self.urls))
+        else:
+            results = [send(url) for url in self.urls]
+        if results and not any(results):
             raise DisplayUnavailable('所有显示屏均未收到有效回执，请检查连接后重试')
 
     def _play_text(self, text):
