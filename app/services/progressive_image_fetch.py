@@ -18,6 +18,7 @@ import time
 from app.services import temp_image_cache
 from app.services.image_preview import jpeg_preview_bytes
 from app.services.middleware_http import middleware_get
+from app.services import lcd_capture
 
 logger = logging.getLogger('progressive_image_fetch')
 
@@ -129,30 +130,33 @@ class ProgressivePanelFetcher:
         car_height: float = 3.0,
         xray_enabled: bool = True,
     ) -> None:
+        expected_session = lcd_capture.session_id()
         with self._guard:
             if self._started:
                 print('[PROG-IMG] 已在拉图，忽略重复启动', flush=True)
                 return
             self._started = True
-            self._stop_flag.clear()
+            self._stop_flag = threading.Event()
+            stop = self._stop_flag
             self._frame_count = 0
 
         def _run() -> None:
             try:
-                self._fetch_all(xray_enabled=xray_enabled)
+                self._fetch_all(xray_enabled=xray_enabled, stop=stop, expected_session=expected_session)
             except Exception as e:
                 logger.warning('[PROG-IMG] 拉图异常: %s', e)
                 print(f'[PROG-IMG] 拉图异常: {e}', flush=True)
             finally:
                 with self._guard:
-                    self._started = False
+                    if self._stop_flag is stop:
+                        self._started = False
 
         self._worker = threading.Thread(
             target=_run, daemon=True, name='x200-image-poll',
         )
         self._worker.start()
 
-    def _fetch_all(self, *, xray_enabled: bool) -> None:
+    def _fetch_all(self, *, xray_enabled: bool, stop=None, expected_session=None) -> None:
         from config import TRANSPARENT_IMAGE_URL, USE_PLACEHOLDER_IMAGES
 
         if not USE_PLACEHOLDER_IMAGES:
@@ -167,10 +171,16 @@ class ProgressivePanelFetcher:
             print('[PROG-IMG] TRANSPARENT_IMAGE_URL 空，跳过 200 透视', flush=True)
             return
 
-        self._poll_x200(x200_url)
+        self._poll_x200(x200_url, stop, expected_session)
 
-    def _poll_x200(self, url: str) -> None:
+    def _poll_x200(self, url: str, stop=None, expected_session=None) -> None:
         from app.services.body_camera_fetch import _is_capture_finished, _looks_like_image
+        stop = self._stop_flag if stop is None else stop
+        expected_session = lcd_capture.session_id() if expected_session is None else expected_session
+        if not lcd_capture.is_current(expected_session):
+            return
+        token = lcd_capture.start('transparent:1', expected_session)
+        last_reference = None
 
         t0 = time.monotonic()
         print(
@@ -181,7 +191,7 @@ class ProgressivePanelFetcher:
 
         completed = False
         try:
-            while not self._stop_flag.is_set():
+            while not stop.is_set() and lcd_capture.is_current(expected_session):
                 if time.monotonic() - t0 > MAX_POLL_SEC:
                     print(
                         f'[PROG-IMG] 200 透视超时结束 frames={self._frame_count} '
@@ -192,16 +202,20 @@ class ProgressivePanelFetcher:
 
                 try:
                     resp = middleware_get(url, timeout=POLL_TIMEOUT)
+                    if stop.is_set() or not lcd_capture.is_current(expected_session):
+                        break
                 except Exception as e:
                     print(f'[PROG-IMG] x200 GET 失败: {e}', flush=True)
-                    if self._stop_flag.wait(POLL_INTERVAL_SEC):
+                    if stop.wait(POLL_INTERVAL_SEC):
                         break
                     continue
 
                 finished, reason = _is_capture_finished(resp)
                 if finished:
                     if _looks_like_image(resp):
-                        self._push_x200_frame(resp.content)
+                        last_reference = self._push_x200_frame(resp.content, expected_session)
+                    if resp.status_code == 200 and isinstance(last_reference, str):
+                        lcd_capture.complete('transparent:1', last_reference, expected_session, token)
                     print(
                         f'[PROG-IMG] 200 透视采集结束 reason={reason} '
                         f'frames={self._frame_count}',
@@ -211,24 +225,26 @@ class ProgressivePanelFetcher:
                     break
 
                 if resp.status_code == 200 and _looks_like_image(resp):
-                    self._push_x200_frame(resp.content)
+                    reference = self._push_x200_frame(resp.content, expected_session)
+                    if isinstance(reference, str):
+                        last_reference = reference
                 elif resp.status_code != 200:
                     print(
                         f'[PROG-IMG] x200 HTTP {resp.status_code}，继续轮询',
                         flush=True,
                     )
 
-                if self._stop_flag.wait(POLL_INTERVAL_SEC):
+                if stop.wait(POLL_INTERVAL_SEC):
                     break
         finally:
             try:
                 from app.devices.xray import send_xray_capture
-                if not completed:
+                if not completed and self._stop_flag is stop and lcd_capture.is_current(expected_session):
                     send_xray_capture(False)
             except Exception as e:
                 print(f'[PROG-IMG] xraycap=false 失败: {e}', flush=True)
 
-    def _push_x200_frame(self, raw: bytes) -> None:
+    def _push_x200_frame(self, raw: bytes, session_id=None) -> str | None:
         if not _panel_push_allowed():
             print('[PROG-IMG] 200 透视帧丢弃（非检测中）', flush=True)
             return
@@ -239,23 +255,24 @@ class ProgressivePanelFetcher:
             preview = jpeg_preview_bytes(raw)
             temp_url = temp_image_cache.put_preview_with_original(raw, preview)
             self._frame_count += 1
-            self._push_slot('x200', temp_url)
+            self._push_slot('x200', temp_url, session_id=session_id)
             if self._frame_count == 1 or self._frame_count % 10 == 0:
                 print(
                     f'[PROG-IMG] 推送 200 透视帧 #{self._frame_count} → {temp_url}',
                     flush=True,
                 )
+            return temp_url
         except Exception as e:
             print(f'[PROG-IMG] 200 透视推送失败: {e}', flush=True)
 
-    def _push_slot(self, name: str, temp_url: str) -> None:
+    def _push_slot(self, name: str, temp_url: str, *, session_id=None) -> None:
         from app.websocket.handler import push_image_ready_group
 
         try:
             if name.startswith('body'):
                 push_image_ready_group('body', {name[-1]: temp_url}, group=1)
             elif name == 'x200':
-                push_image_ready_group('transparent', {'1': temp_url}, group=1)
+                push_image_ready_group('transparent', {'1': temp_url}, group=1, session_id=session_id)
             elif name == 'x160':
                 push_image_ready_group('transparent', {'2': temp_url}, group=1)
             elif name == 'merge':

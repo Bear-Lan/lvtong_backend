@@ -11,6 +11,7 @@ import threading
 import time
 
 from app.services.capture_guard import CaptureBlockedError, ensure_capture_allowed
+from app.services import lcd_capture
 
 logger = logging.getLogger('body_camera_fetch')
 
@@ -68,23 +69,26 @@ class BodyCameraFetcher:
             ensure_capture_allowed()
         except CaptureBlockedError:
             return
+        expected_session = lcd_capture.session_id()
         with self._guard:
             if self._started:
                 print('[BODY-CAM] 已在拉图，忽略重复启动', flush=True)
                 return
             self._started = True
-            self._stop.clear()
+            self._stop = threading.Event()
+            stop = self._stop
             self._frame_count = 0
 
         def _run() -> None:
             try:
-                self._poll_images()
+                self._poll_images(stop, expected_session)
             except Exception as e:
                 logger.warning('[BODY-CAM] 异常: %s', e)
                 print(f'[BODY-CAM] 异常: {e}', flush=True)
             finally:
                 with self._guard:
-                    self._started = False
+                    if self._stop is stop:
+                        self._started = False
 
         self._worker = threading.Thread(
             target=_run, daemon=True, name='body-camera-poll',
@@ -103,12 +107,23 @@ class BodyCameraFetcher:
             print('[BODY-CAM] camcap=true 组播失败', flush=True)
         return ok
 
-    def _poll_images(self) -> None:
+    def _poll_images(self, stop=None, expected_session=None) -> None:
         from config.devices import BODY_CAMERA_IMAGE_URL
         from app.services.middleware_http import middleware_get
         from app.services import temp_image_cache
         from app.services.image_preview import jpeg_preview_bytes
         from app.websocket.handler import push_image_ready_group
+
+        stop = self._stop if stop is None else stop
+        expected_session = lcd_capture.session_id() if expected_session is None else expected_session
+        if not lcd_capture.is_current(expected_session):
+            return
+        token = lcd_capture.start('body:1', expected_session)
+        last_reference = None
+
+        def push_current(kind, urls, **kwargs):
+            if not stop.is_set() and lcd_capture.is_current(expected_session):
+                push_image_ready_group(kind, urls, **kwargs, session_id=expected_session)
 
         url = (BODY_CAMERA_IMAGE_URL or '').strip()
         if not url:
@@ -120,7 +135,7 @@ class BodyCameraFetcher:
 
         completed = False
         try:
-            while not self._stop.is_set():
+            while not stop.is_set() and lcd_capture.is_current(expected_session):
                 if time.monotonic() - t0 > MAX_POLL_SEC:
                     print(
                         f'[BODY-CAM] 超时结束 frames={self._frame_count} '
@@ -132,28 +147,32 @@ class BodyCameraFetcher:
                 try:
                     generation = ensure_capture_allowed()
                 except CaptureBlockedError:
-                    if self._stop.wait(POLL_INTERVAL_SEC):
+                    if stop.wait(POLL_INTERVAL_SEC):
                         break
                     continue
 
                 try:
                     resp = middleware_get(url, timeout=POLL_TIMEOUT)
                     ensure_capture_allowed(generation)
+                    if stop.is_set() or not lcd_capture.is_current(expected_session):
+                        break
                 except CaptureBlockedError:
                     continue
                 except Exception as e:
                     print(f'[BODY-CAM] image GET 失败: {e}', flush=True)
-                    if self._stop.wait(POLL_INTERVAL_SEC):
+                    if stop.wait(POLL_INTERVAL_SEC):
                         break
                     continue
 
                 finished, reason = _is_capture_finished(resp)
                 if finished:
                     if _looks_like_image(resp):
-                        self._push_frame(
+                        last_reference = self._push_frame(
                             resp.content, temp_image_cache, jpeg_preview_bytes,
-                            push_image_ready_group, generation,
+                            push_current, generation,
                         )
+                    if resp.status_code == 200 and isinstance(last_reference, str):
+                        lcd_capture.complete('body:1', last_reference, expected_session, token)
                     print(
                         f'[BODY-CAM] 采集结束 reason={reason} '
                         f'frames={self._frame_count}',
@@ -163,23 +182,25 @@ class BodyCameraFetcher:
                     break
 
                 if resp.status_code == 200 and _looks_like_image(resp):
-                    self._push_frame(
+                    reference = self._push_frame(
                         resp.content, temp_image_cache, jpeg_preview_bytes,
-                        push_image_ready_group, generation,
+                        push_current, generation,
                     )
+                    if isinstance(reference, str):
+                        last_reference = reference
                 elif resp.status_code != 200:
                     print(
                         f'[BODY-CAM] image HTTP {resp.status_code}，继续轮询',
                         flush=True,
                     )
 
-                if self._stop.wait(POLL_INTERVAL_SEC):
+                if stop.wait(POLL_INTERVAL_SEC):
                     break
         finally:
-            if not completed:
+            if not completed and self._stop is stop and lcd_capture.is_current(expected_session):
                 _send_camcap(False)
 
-    def _push_frame(self, raw: bytes, cache, jpeg_preview_bytes, push_fn, generation=None) -> None:
+    def _push_frame(self, raw: bytes, cache, jpeg_preview_bytes, push_fn, generation=None) -> str | None:
         try:
             ensure_capture_allowed(generation)
             preview = jpeg_preview_bytes(raw)
@@ -192,6 +213,7 @@ class BodyCameraFetcher:
                     f'[BODY-CAM] 推送车身帧 #{self._frame_count} → {temp_url}',
                     flush=True,
                 )
+            return temp_url
         except Exception as e:
             print(f'[BODY-CAM] 推送失败: {e}', flush=True)
 

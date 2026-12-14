@@ -412,7 +412,7 @@ def push_image_ready(image_type: str, url: str, *, origin='auto', session_id=Non
     })
 
 
-def push_image_ready_group(image_type: str, urls: dict, group: int = 1):
+def push_image_ready_group(image_type: str, urls: dict, group: int = 1, *, session_id=None):
     """推送分组图像（对齐前端 mock_back：urls['1'|'2'|'3']）
 
     image_type: body | transparent
@@ -420,7 +420,7 @@ def push_image_ready_group(image_type: str, urls: dict, group: int = 1):
     # 键统一成字符串，避免部分客户端把 1 当成数字键读不到
     norm = {str(k): v for k, v in (urls or {}).items() if v}
     from app.services.inspection_session import record_event
-    record_event('image_ready', {'imageType': image_type, 'urls': norm})
+    record_event('image_ready', {'imageType': image_type, 'urls': norm, 'sessionId': session_id})
     n = get_socketio_clients_count()
     socketio.emit('message', {
         'type': 'image_ready',
@@ -429,6 +429,7 @@ def push_image_ready_group(image_type: str, urls: dict, group: int = 1):
             'imageType': image_type,
             'group': group,
             'urls': norm,
+            'sessionId': session_id,
         },
     })
     print(

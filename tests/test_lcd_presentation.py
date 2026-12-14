@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from app.devices.driver_intake_display import DriverIntakeDisplay
-from app.devices.lcd_photos import inspection_photos, lcd_image
+from app.devices.lcd_photos import inspection_photos, lcd_image, put_completed_photo
 
 
 class PresentationTests(unittest.TestCase):
@@ -18,6 +18,8 @@ class PresentationTests(unittest.TestCase):
                          'draft': {'captureThumbs': {'head': '/api/images/head.jpg',
                                                      'tail': '/api/images/tail.jpg'}}}
         self.store.snapshot.side_effect = lambda: self.snapshot
+        for key in ('head', 'tail'):
+            put_completed_photo(self.snapshot, key, self.snapshot['draft']['captureThumbs'][key])
         self.display = DriverIntakeDisplay(self.store, [
             {'ip_address': '192.0.2.133', 'config': {'qrContent': 'fixed-qr'}},
             {'ip_address': '192.0.2.134'},
@@ -100,8 +102,65 @@ class PresentationTests(unittest.TestCase):
         self.snapshot['draft'].update(panelImages={'body': {'1': 'body'},
             'transparent': {'1': 'xray200', '2': 'xray160'}},
             radarCloudImageUrl='3d', captureThumbs={'head': 'head', 'tail': 'tail', 'top': 'top'})
+        self.snapshot['lcdPhotos'] = []
+        for key, ref in [('head', 'head'), ('tail', 'tail'), ('body:1', 'body'), ('top', 'top'),
+                         ('geometry:3d', '3d'), ('transparent:1', 'xray200'), ('transparent:2', 'xray160')]:
+            put_completed_photo(self.snapshot, key, ref)
         self.assertEqual([ref for _, ref in inspection_photos(self.snapshot)],
                          ['head', 'tail', 'body', 'top', '3d', 'xray200', 'xray160'])
+
+    def test_progressive_draft_does_not_enter_playlist(self):
+        self.snapshot['lcdPhotos'] = []
+        self.snapshot['draft']['panelImages'] = {'body': {'1': 'partial'}, 'transparent': {'1': 'partial'}}
+        self.assertEqual(inspection_photos(self.snapshot), [])
+
+    def test_queued_old_result_cannot_overwrite_new_detection(self):
+        pending = []
+        self.display._background = lambda op, *args: pending.append((op, args))
+        self.display.after_submission(0)
+        self.snapshot['sessionId'] = 'next'
+        op, args = pending.pop()
+        op(*args)
+        self.display._post.assert_not_called()
+
+    def test_new_detection_interrupts_previous_result_timer(self):
+        self.display._background = lambda op, *args: op(*args)
+        self.display.after_submission(0)
+        self.snapshot = {'sessionId': 'next', 'phase': 'detecting',
+                         'booking': {'vehicle_type': 'small'}, 'draft': {}}
+        self.display._post.reset_mock()
+        self.display.refresh()
+        self.assertEqual(self.display._post.call_count, 2)
+        self.assertIn('.133:', self.display._post.call_args_list[0].args[0])
+
+    def test_retake_after_submission_cannot_overwrite_result(self):
+        self.snapshot['phase'] = 'submitted'
+        with self.assertRaises(ValueError):
+            self.display.request_retake('license_main')
+        self.display._post.assert_not_called()
+
+    def test_insertion_replacement_and_removal_preserve_rotation(self):
+        with patch('app.devices.driver_intake_display.lcd_image', side_effect=lambda ref, root: ref):
+            self.display.refresh()  # head
+            put_completed_photo(self.snapshot, 'top', 'top')
+            put_completed_photo(self.snapshot, 'head', 'new-head')
+            self.display._next_refresh = 0
+            self.display.refresh()  # tail, not repeated head
+            self.assertEqual(self.display._post.call_args.args[1]['info']['line1'], '车尾照片')
+            put_completed_photo(self.snapshot, 'head', '')
+            self.display._next_refresh = 0
+            self.display.refresh()  # top
+            self.assertEqual(self.display._post.call_args.args[1]['info']['line1'], '车顶照片')
+
+    def test_slow_display_gets_five_seconds_after_acknowledgment(self):
+        clock = [100.0]
+        def slow_post(url, body):
+            clock[0] += 2
+        self.display._post.side_effect = slow_post
+        with patch('app.devices.driver_intake_display.time.monotonic', side_effect=lambda: clock[0]), \
+             patch('app.devices.driver_intake_display.lcd_image', return_value='photo'):
+            self.display.refresh()
+        self.assertEqual(self.display._next_refresh, clock[0] + 5)
 
     def test_loader_encodes_local_image_and_rejects_path_escape(self):
         import cv2

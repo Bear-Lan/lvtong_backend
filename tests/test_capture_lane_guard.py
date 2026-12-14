@@ -194,7 +194,7 @@ class CaptureLaneGuardTest(unittest.TestCase):
     def test_late_body_response_is_discarded_and_poll_resumes_when_clear(self):
         fetcher = object.__new__(body.BodyCameraFetcher)
         fetcher._stop = Mock()
-        fetcher._stop.is_set.side_effect = [False, False]
+        fetcher._stop.is_set.return_value = False
         fetcher._stop.wait.return_value = True
         fetcher._frame_count = 0
         response = SimpleNamespace(status_code=200, headers={'Content-Type': 'image/jpeg'}, content=b'\xff\xd8' + b'a' * 30)
@@ -212,7 +212,7 @@ class CaptureLaneGuardTest(unittest.TestCase):
         for _ in range(5):
             self.scheduler._try_release_after_accept(1, 27)
         response.headers['Capture-Finish'] = 'true'
-        fetcher._stop.is_set.side_effect = [False]
+        fetcher._stop.is_set.return_value = False
         with patch.object(body, '_send_camcap'), \
              patch('app.services.middleware_http.middleware_get', return_value=response) as get, \
              patch.object(fetcher, '_push_frame') as push:

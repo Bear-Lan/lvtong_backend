@@ -113,6 +113,7 @@ class DriverIntakeDisplay:
         self._lock = threading.Lock()
         self._next_refresh = 0.0
         self._result_until = 0.0
+        self._result_session_id = None
         self._arrival_played = False
         self._arrival_session_id = None
         self._clear_frames = 0
@@ -121,6 +122,7 @@ class DriverIntakeDisplay:
         self._thread = None
         self._presentation_key = None
         self._slide_index = 0
+        self._last_slide_name = None
         self._photo_cache = {}
         self._qr_refresh = 0.0
         self._qr_notice_until = 0.0
@@ -222,7 +224,9 @@ class DriverIntakeDisplay:
         errors = []
         with self._lock:
             snapshot = self.sessions.snapshot()
-            self._presentation_key = (snapshot.get('sessionId'), (snapshot.get('booking') or {}).get('vehicle_type'))
+            if snapshot.get('phase') != 'detecting':
+                raise ValueError('请在当前检测流程中发送重拍提示')
+            self._prepare_presentation(snapshot)
             try:
                 self._send((text, self.default_lines[1]), DEFAULT_TIMEOUT,
                            urls=self._qr_targets(snapshot))
@@ -277,16 +281,22 @@ class DriverIntakeDisplay:
     def after_submission(self, result_status, reason=None, image=''):
         if self.url:
             # Snapshot roles before the browser immediately resets the session.
-            targets = self._qr_targets(self.sessions.snapshot())
-            self._background(self._show_result, result_status, str(reason), image, targets)
+            snapshot = self.sessions.snapshot()
+            targets = self._qr_targets(snapshot)
+            self._background(self._show_result, result_status, str(reason), image, targets, snapshot.get('sessionId'))
 
-    def _show_result(self, result_status, reason, image='', targets=None):
+    def _show_result(self, result_status, reason, image='', targets=None, session_id=None):
         text = RESULT_TEXTS[1 if result_status == 1 else 0]
         with self._lock:
+            current = self.sessions.snapshot()
+            if session_id and current.get('phase') in ('booking', 'detecting', 'submitted') and current.get('sessionId') != session_id:
+                logger.info('LCD 丢弃旧会话排队结果 session=%s', session_id)
+                return
             try:
                 self._send((text, ''), RESULT_TIMEOUT, image=image,
                            urls=targets or self._qr_targets(self.sessions.snapshot()))
                 self._result_until = time.monotonic() + RESULT_TIMEOUT
+                self._result_session_id = session_id
                 self._next_refresh = self._result_until
                 self._qr_refresh = self._qr_notice_until = 0
             except DisplayUnavailable as exc:
@@ -299,16 +309,20 @@ class DriverIntakeDisplay:
         target = self._upper_url if large else self._lower_url
         return (target,) if target else self.urls[:1]
 
-    def _refresh_detection(self, snapshot, now):
+    def _prepare_presentation(self, snapshot):
         key = (snapshot.get('sessionId'), (snapshot.get('booking') or {}).get('vehicle_type'))
         if key != self._presentation_key:
             self._presentation_key = key
             self._slide_index = 0
+            self._last_slide_name = None
             self._photo_cache.clear()
             self._qr_refresh = self._qr_notice_until = 0
             self._next_refresh = 0
             logger.info('LCD 检测分屏 session=%s vehicle_type=%s qr=%s',
                         key[0], key[1], self._qr_targets(snapshot))
+
+    def _refresh_detection(self, snapshot, now):
+        self._prepare_presentation(snapshot)
         qr_targets = self._qr_targets(snapshot)
         photos_targets = tuple(url for url in self.urls if url not in qr_targets)
         if now >= self._qr_refresh:
@@ -320,10 +334,12 @@ class DriverIntakeDisplay:
                 logger.warning('LCD 二维码屏下发失败，继续更新照片屏')
         if now < self._next_refresh:
             return
-        self._next_refresh = time.monotonic() + 5
+        self._next_refresh = time.monotonic() + 2  # Retry on failure; successful display gets a full 5 seconds.
         if not photos_targets:
             return
         photos = inspection_photos(snapshot)
+        names = [name for name, _ in photos]
+        self._slide_index = names.index(self._last_slide_name) + 1 if self._last_slide_name in names else 0
         # Keep only current refs, so live body/X-ray updates cannot grow memory indefinitely.
         refs = {ref for _, ref in photos}
         self._photo_cache = {ref: data for ref, data in self._photo_cache.items() if ref in refs}
@@ -340,15 +356,19 @@ class DriverIntakeDisplay:
                 logger.warning('LCD 跳过不可用检测图片 name=%s', name)
                 continue
             current = self.sessions.snapshot()
-            if current.get('sessionId') != snapshot.get('sessionId') or current.get('phase') != 'detecting':
+            if (current.get('sessionId') != snapshot.get('sessionId') or current.get('phase') != 'detecting'
+                    or (name, ref) not in inspection_photos(current)):
                 self._next_refresh = 0
                 return
             self._send((name, '绿通快检查验结果'), DEFAULT_TIMEOUT,
                        image=encoded, urls=photos_targets)
             self._slide_index = index + 1
+            self._last_slide_name = name
+            self._next_refresh = time.monotonic() + 5
             return
         self._send(('等待检测照片', '绿通快检查验结果'), DEFAULT_TIMEOUT,
                    qr=False, urls=photos_targets)
+        self._next_refresh = time.monotonic() + 5
 
     def _background(self, operation, *args):
         def run():
@@ -362,9 +382,13 @@ class DriverIntakeDisplay:
     def refresh(self):
         with self._lock:
             now = time.monotonic()
+            snapshot = self.sessions.snapshot()
+            if (snapshot.get('phase') in ('booking', 'detecting') and self._result_session_id
+                    and snapshot.get('sessionId') != self._result_session_id):
+                self._result_until = 0
+                self._result_session_id = None
             if now < self._result_until:
                 return
-            snapshot = self.sessions.snapshot()
             if snapshot.get('phase') == 'detecting':
                 self._refresh_detection(snapshot, now)
                 return

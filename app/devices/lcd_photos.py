@@ -4,21 +4,35 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 
+PHOTO_NAMES = {'head': '车头照片', 'tail': '车尾照片', 'top': '车顶照片',
+               'body:1': '车身照片', 'transparent:1': '200kV透视图',
+               'transparent:2': '160kV透视图', 'transparent:3': '拼接透视图',
+               'geometry:3d': '三维长宽高截图', 'geometry:top': '三维俯视图',
+               'geometry:side': '三维侧视图'}
+
+
+def put_completed_photo(document, key, reference):
+    """Append in completion order; replace the same category in place, never duplicate it."""
+    if key not in PHOTO_NAMES:
+        raise ValueError('不支持的LCD照片类别')
+    photos = document.setdefault('lcdPhotos', [])
+    existing = next((i for i, item in enumerate(photos) if item['key'] == key), None)
+    if not reference:
+        if existing is not None:
+            photos.pop(existing)
+        return
+    photo = {'key': key, 'name': PHOTO_NAMES[key], 'url': reference}
+    if existing is None:
+        photos.append(photo)
+    else:
+        photos[existing] = photo
+
+
 def inspection_photos(snapshot):
-    draft = snapshot.get('draft') or {}
-    thumbs = draft.get('captureThumbs') or {}
-    panels = draft.get('panelImages') or {}
-    photos = [(label, thumbs.get(key)) for key, label in
-              (('head', '车头照片'), ('tail', '车尾照片'))]
-    photos += [('车身照片', (panels.get('body') or {}).get('1')),
-               ('车顶照片', thumbs.get('top')),
-               ('三维长宽高截图', draft.get('radarCloudImageUrl'))]
-    for key, label in (('radarCloudTopImageUrl', '三维俯视图'),
-                       ('radarCloudSideImageUrl', '三维侧视图')):
-        photos.append((label, draft.get(key)))
-    photos += [('透视图 ' + str(key), ref) for key, ref in
-               sorted((panels.get('transparent') or {}).items())]
-    return [(name, ref) for name, ref in photos if isinstance(ref, str) and ref]
+    # Do not fall back to progressive panel images, including old sessions from
+    # before this version: the existence of a frame does not prove completion.
+    return [(item['name'], item['url']) for item in snapshot.get('lcdPhotos', [])
+            if item.get('key') in PHOTO_NAMES and isinstance(item.get('url'), str) and item['url']]
 
 
 def lcd_image(reference, image_root):

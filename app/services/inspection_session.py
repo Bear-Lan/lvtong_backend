@@ -16,6 +16,7 @@ from urllib.parse import quote
 
 from sqlalchemy import Column, Integer, MetaData, Table, Text, select, update
 from app.services.ai_draft_policy import MANUAL_FIELDS, ai_change_allowed
+from app.devices.lcd_photos import PHOTO_NAMES, put_completed_photo
 
 metadata = MetaData()
 MANUAL_PHOTO_FIELDS = {'head', 'tail', 'top', 'goods', 'evidence', 'license', 'passcode'}
@@ -31,7 +32,20 @@ class SessionConflict(ValueError):
 def _new_document(revision=0):
     return {'sessionId': uuid.uuid4().hex, 'revision': revision, 'phase': 'idle',
             'booking': {}, 'workflow': {}, 'draft': {}, 'geometryUrl': '',
-            'updatedBy': '', 'submittedId': None, '_versions': {}}
+            'updatedBy': '', 'submittedId': None, '_versions': {}, 'lcdPhotos': [], 'lcdCaptureTokens': {}}
+
+
+def _sync_completed_photos(doc):
+    """Single shots are final; 3D views are eligible only after geometry finishes."""
+    if doc['phase'] != 'detecting':
+        return
+    draft = doc['draft']
+    for key in ('head', 'tail', 'top'):
+        put_completed_photo(doc, key, draft.get('captureThumbs', {}).get(key))
+    geometry_ready = (doc.get('geometryCapture') or {}).get('state') in ('finished', 'ready')
+    for key, field in (('3d', 'radarCloudImageUrl'), ('top', 'radarCloudTopImageUrl'),
+                       ('side', 'radarCloudSideImageUrl')):
+        put_completed_photo(doc, 'geometry:' + key, draft.get(field) if geometry_ready else '')
 
 
 def _cloud_vehicle_size(geometry):
@@ -287,12 +301,39 @@ class InspectionSessionStore:
                 if protected:
                     doc['draft'].setdefault('aiMarks', {})[field] = ''
                     doc['_versions']['manualFields.' + field] = doc['revision']
+            # A stitched image is a completed user operation; streaming slots 1/2
+            # must arrive through the capture-completed event instead.
+            for path, _, value, _ in prepared:
+                if path[0] == 'panelImages':
+                    for slot in ('1', '2', '3'):
+                        key = path[1] + ':' + slot
+                        if key in PHOTO_NAMES and not value.get(slot):
+                            put_completed_photo(doc, key, '')
+                if path == ['panelImages', 'transparent']:
+                    before = next((p['url'] for p in doc.get('lcdPhotos', [])
+                                   if p['key'] == 'transparent:3'), '')
+                    if value.get('3', '') != before:
+                        put_completed_photo(doc, 'transparent:3', value.get('3', ''))
+            _sync_completed_photos(doc)
         return self.snapshot()
 
     def record(self, event, data):
         with self.transaction() as doc:
             old_draft = copy.deepcopy(doc['draft'])
-            if event == 'booking_reset' or event == 'booking_rejected':
+            if event in ('lcd_capture_started', 'lcd_capture_completed'):
+                if doc['phase'] != 'detecting' or not data.get('sessionId') or data['sessionId'] != doc['sessionId']:
+                    return
+                key = data.get('key')
+                if key not in PHOTO_NAMES or not data.get('token'):
+                    return
+                tokens = doc.setdefault('lcdCaptureTokens', {})
+                if event == 'lcd_capture_started':
+                    tokens[key] = data['token']
+                elif tokens.get(key) == data['token']:
+                    put_completed_photo(doc, key, self._share_panel_image(data['url']))
+                else:
+                    return
+            elif event == 'booking_reset' or event == 'booking_rejected':
                 revision = doc['revision']
                 doc.clear()
                 doc.update(_new_document(revision))
@@ -330,6 +371,8 @@ class InspectionSessionStore:
                 if doc['phase'] != 'detecting':
                     return
                 shared = copy.deepcopy(data)
+                if shared.get('capture') is not None:
+                    doc['geometryCapture'] = copy.deepcopy(shared['capture'])
                 for view in shared.get('views', {}).values():
                     view['imageUrl'] = self._share_image(view['imageUrl'])
                 doc['geometryUrl'] = self._write_asset(json.dumps(shared, ensure_ascii=False, allow_nan=False).encode(), '.json')
@@ -355,6 +398,8 @@ class InspectionSessionStore:
                     body_image = self._share_panel_image(data['body_image_path'])
                     doc.setdefault('images', {}).setdefault('body', {})['1'] = body_image
                     doc['draft'].setdefault('panelImages', {}).setdefault('body', {})['1'] = body_image
+                    if doc['phase'] == 'detecting':
+                        put_completed_photo(doc, 'body:1', body_image)
                 for source, target in (('head_image_path', 'head'), ('tail_image_path', 'tail'), ('top_image_path', 'top'), ('passcode_image_path', 'passcode')):
                     if data.get(source):
                         doc['draft'].setdefault('manualPhotos', {})[target] = True
@@ -383,6 +428,7 @@ class InspectionSessionStore:
                 doc['booking'] = copy.deepcopy(data['booking'])
             if data.get('activeClientId') and event in ('booking_open', 'booking_accepted'):
                 doc['activeClientId'] = data['activeClientId']
+            _sync_completed_photos(doc)
             self._touch(doc)
             for field, value in doc['draft'].items():
                 old_value = old_draft.get(field)
