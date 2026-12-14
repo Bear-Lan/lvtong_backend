@@ -19,7 +19,7 @@ from app.devices.lcd_photos import inspection_photos, lcd_image
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
-DEFAULT_LINES = ('绿通车辆资料上传', '请扫码提交查验资料')
+DEFAULT_LINES = ('绿通司机请扫码', '请提交行驶证和货物照片')
 DEFAULT_TIMEOUT = 60
 RESULT_TIMEOUT = 10
 RESULT_TEXTS = {0: '检验合格，请通行', 1: '检验不合格，请缴费通行'}
