@@ -178,7 +178,7 @@ class DriverBoardTests(unittest.TestCase):
                 now.return_value = 160
                 self.display.refresh()
                 self.assertEqual(self.display._http.post.call_args.kwargs['json']['info']['line1'], '自定义标题')
-        self.sessions.snapshot.assert_not_called()
+        self.assertGreater(self.sessions.snapshot.call_count, 0)
 
     def test_retake_rejects_invalid_types_and_unconfigured_board(self):
         path = '/api/driver-intake/retake'

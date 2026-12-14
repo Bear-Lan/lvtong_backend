@@ -14,6 +14,7 @@ from urllib.parse import urlsplit, urlunsplit
 import requests
 
 from app.services.system_config import value
+from app.devices.lcd_photos import inspection_photos, lcd_image
 
 
 logger = logging.getLogger(__name__)
@@ -74,6 +75,8 @@ class DriverIntakeDisplay:
         ) or ((fallback_url,) if fallback_url else ())
         # 兼容 API 的可用性判断；实际下发始终遍历所有 urls。
         self.url = self.urls[0] if self.urls else ''
+        self._lower_url = self.urls[0] if devices[0].get('ip_address') else ''
+        self._upper_url = self.urls[-1] if len(devices) > 1 and devices[1].get('ip_address') else ''
         self.qr_content = config.get('qrContent', '')
         image_path = config.get('qrImagePath', 'assets/driver-board/mini-program-qrcode.png' if host else '')
         if not self.qr_content and image_path:
@@ -116,6 +119,12 @@ class DriverIntakeDisplay:
         self._arrival_lock = threading.Lock()
         self._stopped = threading.Event()
         self._thread = None
+        self._presentation_key = None
+        self._slide_index = 0
+        self._photo_cache = {}
+        self._qr_refresh = 0.0
+        self._qr_notice_until = 0.0
+        self._qr_notice = None
 
     @property
     def configured(self):
@@ -129,7 +138,7 @@ class DriverIntakeDisplay:
     def stop(self):
         self._stopped.set()
 
-    def _send(self, lines, timeout, *, qr=True, image=None):
+    def _send(self, lines, timeout, *, qr=True, image=None, urls=None):
         # Cmd 125 模板可将前两行文字与二维码同时显示。
         body = {
             'Cmd': 125,
@@ -138,7 +147,7 @@ class DriverIntakeDisplay:
                      'qrcode': image if image is not None else self.qr_content if qr else '',
                      'picUrl': '', 'audio': '', 'timeout': timeout},
         }
-        self._post_all('/display', body)
+        self._post_all('/display', body, urls=urls)
 
     def _post(self, url, body):
         response = None
@@ -161,9 +170,10 @@ class DriverIntakeDisplay:
         if code != 0:
             raise DisplayUnavailable('显示屏未接受提示，请稍后重试')
 
-    def _post_all(self, path, body):
+    def _post_all(self, path, body, *, urls=None):
         """同批并发下发，不等待一屏回执才启动另一屏；不重试播放命令。"""
         batch = uuid.uuid4().hex[:12]
+        targets = self.urls if urls is None else tuple(urls)
         started = time.monotonic()
 
         def send(display_url):
@@ -181,11 +191,11 @@ class DriverIntakeDisplay:
                         batch, parts.hostname, path, (time.monotonic() - sent) * 1000)
             return True
 
-        if len(self.urls) > 1:
-            with ThreadPoolExecutor(max_workers=len(self.urls), thread_name_prefix='lcd-send') as pool:
-                results = list(pool.map(send, self.urls))
+        if len(targets) > 1:
+            with ThreadPoolExecutor(max_workers=len(targets), thread_name_prefix='lcd-send') as pool:
+                results = list(pool.map(send, targets))
         else:
-            results = [send(url) for url in self.urls]
+            results = [send(url) for url in targets]
         if results and not any(results):
             raise DisplayUnavailable('所有显示屏均未收到有效回执，请检查连接后重试')
 
@@ -211,9 +221,16 @@ class DriverIntakeDisplay:
         text = RETAKE_PROMPTS[kind]
         errors = []
         with self._lock:
+            snapshot = self.sessions.snapshot()
+            self._presentation_key = (snapshot.get('sessionId'), (snapshot.get('booking') or {}).get('vehicle_type'))
             try:
-                self._send((text, self.default_lines[1]), DEFAULT_TIMEOUT)
-                self._next_refresh = time.monotonic() + DEFAULT_TIMEOUT
+                self._send((text, self.default_lines[1]), DEFAULT_TIMEOUT,
+                           urls=self._qr_targets(snapshot))
+                self._qr_notice = (text, self.default_lines[1])
+                self._qr_notice_until = time.monotonic() + DEFAULT_TIMEOUT
+                self._qr_refresh = self._qr_notice_until
+                if snapshot.get('phase') != 'detecting':
+                    self._next_refresh = self._qr_notice_until
             except DisplayUnavailable as exc:
                 errors.append(f'屏幕文字更新失败（{exc}）')
             try:
@@ -259,18 +276,79 @@ class DriverIntakeDisplay:
 
     def after_submission(self, result_status, reason=None, image=''):
         if self.url:
-            self._background(self._show_result, result_status, str(reason), image)
+            # Snapshot roles before the browser immediately resets the session.
+            targets = self._qr_targets(self.sessions.snapshot())
+            self._background(self._show_result, result_status, str(reason), image, targets)
 
-    def _show_result(self, result_status, reason, image=''):
+    def _show_result(self, result_status, reason, image='', targets=None):
         text = RESULT_TEXTS[1 if result_status == 1 else 0]
         with self._lock:
             try:
-                self._send((text, ''), RESULT_TIMEOUT, image=image)
+                self._send((text, ''), RESULT_TIMEOUT, image=image,
+                           urls=targets or self._qr_targets(self.sessions.snapshot()))
                 self._result_until = time.monotonic() + RESULT_TIMEOUT
                 self._next_refresh = self._result_until
+                self._qr_refresh = self._qr_notice_until = 0
             except DisplayUnavailable as exc:
                 logger.warning('结果屏显失败：%s', exc)
-            self._play_text(text)
+            self._post_all('/playText', {'soundText': text},
+                           urls=targets or self._qr_targets(self.sessions.snapshot()))
+
+    def _qr_targets(self, snapshot):
+        large = (snapshot.get('booking') or {}).get('vehicle_type') == 'large'
+        target = self._upper_url if large else self._lower_url
+        return (target,) if target else self.urls[:1]
+
+    def _refresh_detection(self, snapshot, now):
+        key = (snapshot.get('sessionId'), (snapshot.get('booking') or {}).get('vehicle_type'))
+        if key != self._presentation_key:
+            self._presentation_key = key
+            self._slide_index = 0
+            self._photo_cache.clear()
+            self._qr_refresh = self._qr_notice_until = 0
+            self._next_refresh = 0
+            logger.info('LCD 检测分屏 session=%s vehicle_type=%s qr=%s',
+                        key[0], key[1], self._qr_targets(snapshot))
+        qr_targets = self._qr_targets(snapshot)
+        photos_targets = tuple(url for url in self.urls if url not in qr_targets)
+        if now >= self._qr_refresh:
+            lines = self._qr_notice if now < self._qr_notice_until else self.default_lines
+            try:
+                self._send(lines, DEFAULT_TIMEOUT, urls=qr_targets)
+                self._qr_refresh = time.monotonic() + 30
+            except DisplayUnavailable:
+                logger.warning('LCD 二维码屏下发失败，继续更新照片屏')
+        if now < self._next_refresh:
+            return
+        self._next_refresh = time.monotonic() + 5
+        if not photos_targets:
+            return
+        photos = inspection_photos(snapshot)
+        # Keep only current refs, so live body/X-ray updates cannot grow memory indefinitely.
+        refs = {ref for _, ref in photos}
+        self._photo_cache = {ref: data for ref, data in self._photo_cache.items() if ref in refs}
+        for offset in range(len(photos)):
+            index = (self._slide_index + offset) % len(photos)
+            name, ref = photos[index]
+            try:
+                encoded = self._photo_cache.get(ref)
+                if encoded is None:
+                    from app.services.panel_preview import run_image_task
+                    encoded = run_image_task(lambda: lcd_image(ref, self.sessions.image_root))
+                    self._photo_cache[ref] = encoded
+            except (ValueError, OSError):
+                logger.warning('LCD 跳过不可用检测图片 name=%s', name)
+                continue
+            current = self.sessions.snapshot()
+            if current.get('sessionId') != snapshot.get('sessionId') or current.get('phase') != 'detecting':
+                self._next_refresh = 0
+                return
+            self._send((name, '绿通快检查验结果'), DEFAULT_TIMEOUT,
+                       image=encoded, urls=photos_targets)
+            self._slide_index = index + 1
+            return
+        self._send(('等待检测照片', '绿通快检查验结果'), DEFAULT_TIMEOUT,
+                   qr=False, urls=photos_targets)
 
     def _background(self, operation, *args):
         def run():
@@ -286,6 +364,14 @@ class DriverIntakeDisplay:
             now = time.monotonic()
             if now < self._result_until:
                 return
+            snapshot = self.sessions.snapshot()
+            if snapshot.get('phase') == 'detecting':
+                self._refresh_detection(snapshot, now)
+                return
+            if self._presentation_key is not None:
+                self._presentation_key = None
+                self._photo_cache.clear()
+                self._next_refresh = 0
             if now >= self._next_refresh:
                 self._next_refresh = now + 10
                 self._send(self.default_lines, DEFAULT_TIMEOUT)
