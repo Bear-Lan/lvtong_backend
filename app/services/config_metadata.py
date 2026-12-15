@@ -48,6 +48,7 @@ PARAMETER_DESCRIPTIONS = {
     'middleware.HEAD_CAPTURE_DEVICE_ID': '自动拍摄车头照片的设备编号，须对应devices表中的相机；不是相机IP。',
     'middleware.TAIL_CAPTURE_DEVICE_ID': '自动拍摄车尾照片的设备编号，须对应devices表中的相机；不是相机IP。',
     'middleware.TOP_CAPTURE_DEVICE_ID': '自动拍摄车顶照片的设备编号，须对应devices表中的相机；不是LAZ点云来源。',
+    'middleware.PERIMETER_LEFT_BASE_URL': '周界左AI视频服务根地址，现场为http://192.168.188.151:8765，视频路径固定为/stream.mjpg；空值停用，重启后端生效。',
     'middleware.XRAY_IMAGE_URL': '200透视图的基础拉取地址；当前连续拉取实际使用TRANSPARENT_IMAGE_URL，配置时通常保持两者一致。',
     'middleware.TRANSPARENT_IMAGE_URL': '当前200透视图连续拉取地址，通常为5003端口的/xray/image；Capture-Finish:true表示正常结束。',
     'middleware.YR_TRANSPARENT_IMAGE_URL': '160透视图兼容拉取地址；空字符串表示不启用该兼容拉图入口。',

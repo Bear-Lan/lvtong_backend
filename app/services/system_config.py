@@ -84,7 +84,10 @@ def _finite(value, low, high):
 def validate(key, value, baseline):
     if key not in baseline:
         raise ValueError('未知配置项：' + key)
-    if key == 'intake.station_id':
+    if key == 'middleware.PERIMETER_LEFT_BASE_URL':
+        from app.services.perimeter_video import validate_base
+        validate_base(value)
+    elif key == 'intake.station_id':
         if not isinstance(value, str) or value and not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', value):
             raise ValueError('站点编号无效')
     elif key == 'intake.windowSeconds':

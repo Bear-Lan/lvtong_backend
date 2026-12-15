@@ -79,6 +79,9 @@ HEAD_CAPTURE_DEVICE_ID = os.environ.get('HEAD_CAPTURE_DEVICE_ID', 'cam_head')
 TAIL_CAPTURE_DEVICE_ID = os.environ.get('TAIL_CAPTURE_DEVICE_ID', 'cam_lane')
 TOP_CAPTURE_DEVICE_ID = os.environ.get('TOP_CAPTURE_DEVICE_ID', 'cam_road')
 
+# 周界左显示AI处理后的视频；右侧仍沿用现有相机链路。
+PERIMETER_LEFT_BASE_URL = os.environ.get('PERIMETER_LEFT_BASE_URL', 'http://192.168.188.151:8765')
+
 # ---- 透视：200=:5003/xray/image；160/拼接暂不接 ----
 XRAY_IMAGE_URL = os.environ.get(
     'XRAY_IMAGE_URL', 'http://192.168.88.201:5003/xray/image',

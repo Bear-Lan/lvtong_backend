@@ -3,7 +3,7 @@
 提供设备状态查询、设备控制、重连等接口。
 对齐 Qt DeviceManager。
 """
-from flask import Blueprint, request, jsonify, current_app
+from flask import Blueprint, request, jsonify, current_app, Response
 
 from app.devices.manager import DeviceManager
 from app.extensions.auth import login_required
@@ -17,6 +17,21 @@ def ok(data=None, message='success'):
 
 def fail(code=400, message='error', data=None):
     return jsonify({'code': code, 'message': message, 'data': data}), code
+
+
+@device_api.get('/perimeter/left/stream')
+@login_required
+def perimeter_stream():
+    import requests
+    from app.services.perimeter_video import open_stream
+    try:
+        content_type, chunks, close = open_stream()
+    except (requests.RequestException, ValueError):
+        return fail(503, '周界AI视频不可用，请检查服务配置和连接')
+    response = Response(chunks, content_type=content_type,
+                        headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
+    response.call_on_close(close)
+    return response
 
 
 # ---- 双工语音通道锁（TTS / 对讲互斥）----
