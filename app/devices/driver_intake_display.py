@@ -1,5 +1,6 @@
 """司机资料 LCD 屏显，使用控制板局域网 /display 接口。"""
 import base64
+import copy
 import logging
 import math
 import re
@@ -14,17 +15,17 @@ from urllib.parse import urlsplit, urlunsplit
 import requests
 
 from app.services.system_config import value
-from app.devices.lcd_photos import inspection_photos, lcd_image
+from app.devices.lcd_photos import inspection_photo_entries, lcd_image
 
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 DEFAULT_LINES = ('绿通司机请扫码', '请提交行驶证和货物照片')
 DEFAULT_TIMEOUT = 60
-RESULT_TIMEOUT = 10
+RESULT_TIMEOUT = 86400  # 厂家协议支持以24小时秒数设置长时显示。
 RESULT_TEXTS = {0: '检验合格，请通行', 1: '检验不合格，请缴费通行'}
 PROMPTS = {
-    1: '绿通自助查验 请扫码拍照',
+    1: '绿通司机请用微信扫码，自助拍摄并上传行驶证和货物照',
     3: '请拍 拖车行驶证',
     4: '请拍 挂车行驶证',
     5: '行驶证不清晰，请重拍',
@@ -100,7 +101,7 @@ class DriverIntakeDisplay:
         if (not isinstance(self.default_lines, (list, tuple)) or len(self.default_lines) != 2
                 or not all(isinstance(line, str) for line in self.default_lines)):
             self.default_lines = DEFAULT_LINES
-        self.arrival_distance = (value('scheduler.workflow', {}) or {}).get('lcdArrivalDistanceMeters', 10)
+        self.arrival_distance = (value('scheduler.workflow', {}) or {}).get('lcdArrivalDistanceMeters', 5)
         self._http = requests.Session()
         self._http.trust_env = False  # 控制板请求直接走现场网络。
         # 每个屏幕独立连接池，避免并发修改同一个 Session 的状态。
@@ -112,17 +113,19 @@ class DriverIntakeDisplay:
             self._screen_http[(parts.scheme, parts.netloc)] = session
         self._lock = threading.Lock()
         self._next_refresh = 0.0
-        self._result_until = 0.0
+        self._holding_result = False
+        self._held_frames = {}
+        self._held_refresh = {}
+        self._last_frames = {}
         self._result_session_id = None
         self._arrival_played = False
         self._arrival_session_id = None
-        self._clear_frames = 0
         self._arrival_lock = threading.Lock()
         self._stopped = threading.Event()
         self._thread = None
         self._presentation_key = None
         self._slide_index = 0
-        self._last_slide_name = None
+        self._last_slide_key = None
         self._photo_cache = {}
         self._qr_refresh = 0.0
         self._qr_notice_until = 0.0
@@ -140,7 +143,7 @@ class DriverIntakeDisplay:
     def stop(self):
         self._stopped.set()
 
-    def _send(self, lines, timeout, *, qr=True, image=None, urls=None):
+    def _frame_body(self, lines, timeout, *, qr=True, image=None):
         # Cmd 125 模板可将前两行文字与二维码同时显示。
         body = {
             'Cmd': 125,
@@ -149,7 +152,13 @@ class DriverIntakeDisplay:
                      'qrcode': image if image is not None else self.qr_content if qr else '',
                      'picUrl': '', 'audio': '', 'timeout': timeout},
         }
-        self._post_all('/display', body, urls=urls)
+        return body
+
+    def _send(self, lines, timeout, *, qr=True, image=None, urls=None):
+        body = self._frame_body(lines, timeout, qr=qr, image=image)
+        accepted = self._post_all('/display', body, urls=urls)
+        for url in accepted:
+            self._last_frames[url] = copy.deepcopy(body)
 
     def _post(self, url, body):
         response = None
@@ -200,6 +209,7 @@ class DriverIntakeDisplay:
             results = [send(url) for url in targets]
         if results and not any(results):
             raise DisplayUnavailable('所有显示屏均未收到有效回执，请检查连接后重试')
+        return tuple(url for url, ok in zip(targets, results) if ok)
 
     def _play_text(self, text):
         self._post_all('/playText', {'soundText': text})
@@ -224,7 +234,7 @@ class DriverIntakeDisplay:
         errors = []
         with self._lock:
             snapshot = self.sessions.snapshot()
-            if snapshot.get('phase') != 'detecting':
+            if snapshot.get('phase') != 'detecting' or self._holding_result:
                 raise ValueError('请在当前检测流程中发送重拍提示')
             self._prepare_presentation(snapshot)
             try:
@@ -258,16 +268,11 @@ class DriverIntakeDisplay:
             if session_id != self._arrival_session_id:
                 self._arrival_session_id = session_id
                 self._arrival_played = False
-                self._clear_frames = 0
             if not session_id:
                 return
             if distance == 0:
-                self._clear_frames = min(self._clear_frames + 1, 5)
-                if self._clear_frames == 5:
-                    self._arrival_played = False
                 return
-            self._clear_frames = 0
-            if self._arrival_played or distance >= self.arrival_distance:
+            if self._arrival_played or distance > self.arrival_distance:
                 return
             self._arrival_played = True
         self._background(self._play_arrival, session_id)
@@ -276,7 +281,8 @@ class DriverIntakeDisplay:
         with self._lock:
             session = self.sessions.snapshot()
             if session.get('phase') == 'detecting' and session.get('sessionId') == session_id:
-                self._play_text(self.prompts[1])
+                # 单次TTS请求内完整重复三遍，避免连续发三条被设备抢占/覆盖。
+                self._play_text('。'.join([self.prompts[1].rstrip('。')] * 3) + '。')
 
     def after_submission(self, result_status, reason=None, image=''):
         if self.url:
@@ -289,20 +295,44 @@ class DriverIntakeDisplay:
         text = RESULT_TEXTS[1 if result_status == 1 else 0]
         with self._lock:
             current = self.sessions.snapshot()
-            if session_id and current.get('phase') in ('booking', 'detecting', 'submitted') and current.get('sessionId') != session_id:
+            if session_id and current.get('phase') in ('detecting', 'submitted') and current.get('sessionId') != session_id:
                 logger.info('LCD 丢弃旧会话排队结果 session=%s', session_id)
                 return
+            self._holding_result = True
+            self._result_session_id = session_id
+            self._held_frames = copy.deepcopy(self._last_frames)
+            for url in targets or self._qr_targets(current):
+                self._held_frames[url] = self._frame_body((text, ''), RESULT_TIMEOUT, image=image)
+            for body in self._held_frames.values():
+                body['info']['timeout'] = RESULT_TIMEOUT
+            self._held_refresh = {}
+            self._refresh_held()
+            logger.info('LCD 结果播报 session=%s result=%s hosts=%s', session_id, result_status, self.urls)
+            latest = self.sessions.snapshot()
+            if latest.get('phase') == 'detecting' and latest.get('sessionId') != session_id:
+                logger.info('LCD 跳过已结束会话的结果播报 session=%s', session_id)
+                return
+            # 屏显失败也继续独立播报；两屏同批发送，不自动重试音频。
+            self._play_text(text)
+
+    def _refresh_held(self):
+        for url, body in self._held_frames.items():
+            latest = self.sessions.snapshot()
+            if latest.get('phase') == 'detecting' and latest.get('sessionId') != self._result_session_id:
+                return
+            if time.monotonic() < self._held_refresh.get(url, 0):
+                continue
             try:
-                self._send((text, ''), RESULT_TIMEOUT, image=image,
-                           urls=targets or self._qr_targets(self.sessions.snapshot()))
-                self._result_until = time.monotonic() + RESULT_TIMEOUT
-                self._result_session_id = session_id
-                self._next_refresh = self._result_until
-                self._qr_refresh = self._qr_notice_until = 0
+                payload = copy.deepcopy(body)
+                payload['DateTime'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                self._post_all('/display', payload, urls=(url,))
+                self._last_frames[url] = copy.deepcopy(body)
+                # 定期续期相同内容，不切换照片、不重复播报，避免一天后设备自行恢复。
+                self._held_refresh[url] = time.monotonic() + RESULT_TIMEOUT / 2
             except DisplayUnavailable as exc:
-                logger.warning('结果屏显失败：%s', exc)
-            self._post_all('/playText', {'soundText': text},
-                           urls=targets or self._qr_targets(self.sessions.snapshot()))
+                self._held_refresh[url] = time.monotonic() + 5
+                logger.warning('LCD 结果画面保持失败 host=%s: %s', urlsplit(url).hostname, exc)
+        self._next_refresh = min(self._held_refresh.values(), default=time.monotonic() + 2)
 
     def _qr_targets(self, snapshot):
         large = (snapshot.get('booking') or {}).get('vehicle_type') == 'large'
@@ -314,7 +344,7 @@ class DriverIntakeDisplay:
         if key != self._presentation_key:
             self._presentation_key = key
             self._slide_index = 0
-            self._last_slide_name = None
+            self._last_slide_key = None
             self._photo_cache.clear()
             self._qr_refresh = self._qr_notice_until = 0
             self._next_refresh = 0
@@ -337,15 +367,15 @@ class DriverIntakeDisplay:
         self._next_refresh = time.monotonic() + 2  # Retry on failure; successful display gets a full 5 seconds.
         if not photos_targets:
             return
-        photos = inspection_photos(snapshot)
-        names = [name for name, _ in photos]
-        self._slide_index = names.index(self._last_slide_name) + 1 if self._last_slide_name in names else 0
+        photos = inspection_photo_entries(snapshot)
+        keys = [key for key, _, _ in photos]
+        self._slide_index = keys.index(self._last_slide_key) + 1 if self._last_slide_key in keys else 0
         # Keep only current refs, so live body/X-ray updates cannot grow memory indefinitely.
-        refs = {ref for _, ref in photos}
+        refs = {ref for _, _, ref in photos}
         self._photo_cache = {ref: data for ref, data in self._photo_cache.items() if ref in refs}
         for offset in range(len(photos)):
             index = (self._slide_index + offset) % len(photos)
-            name, ref = photos[index]
+            key, name, ref = photos[index]
             try:
                 encoded = self._photo_cache.get(ref)
                 if encoded is None:
@@ -357,13 +387,13 @@ class DriverIntakeDisplay:
                 continue
             current = self.sessions.snapshot()
             if (current.get('sessionId') != snapshot.get('sessionId') or current.get('phase') != 'detecting'
-                    or (name, ref) not in inspection_photos(current)):
+                    or (key, name, ref) not in inspection_photo_entries(current)):
                 self._next_refresh = 0
                 return
             self._send((name, '绿通快检查验结果'), DEFAULT_TIMEOUT,
                        image=encoded, urls=photos_targets)
             self._slide_index = index + 1
-            self._last_slide_name = name
+            self._last_slide_key = key
             self._next_refresh = time.monotonic() + 5
             return
         self._send(('等待检测照片', '绿通快检查验结果'), DEFAULT_TIMEOUT,
@@ -383,11 +413,18 @@ class DriverIntakeDisplay:
         with self._lock:
             now = time.monotonic()
             snapshot = self.sessions.snapshot()
-            if (snapshot.get('phase') in ('booking', 'detecting') and self._result_session_id
+            if (self._holding_result and snapshot.get('phase') == 'detecting'
                     and snapshot.get('sessionId') != self._result_session_id):
-                self._result_until = 0
+                self._holding_result = False
+                self._held_frames.clear()
+                self._held_refresh.clear()
+                self._last_frames.clear()
                 self._result_session_id = None
-            if now < self._result_until:
+            if self._holding_result:
+                self._refresh_held()
+                return
+            if snapshot.get('phase') == 'submitted':
+                # 提交事件已落库、结果任务尚未取锁时，不能先把照片屏刷回空闲。
                 return
             if snapshot.get('phase') == 'detecting':
                 self._refresh_detection(snapshot, now)

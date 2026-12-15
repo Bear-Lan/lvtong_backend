@@ -57,34 +57,34 @@ class DriverBoardTests(unittest.TestCase):
         self.headers = {'Authorization': 'Bearer ' + create_token({'username': 'operator'}),
                         'X-Inspection-Client': 'pad-1'}
 
-    def test_arrival_is_strict_and_rearms_only_after_consecutive_clear_frames(self):
-        for distance in (10, 9, 8, 0, 0, 11, 9, 0, 0, 0, 0, 0, 9):
+    def test_arrival_at_five_meters_once_per_session_despite_zero_frames(self):
+        for distance in (10, 5.1, 5, 4.8, 0, 0, 11, 4, 0, 0, 0, 0, 0, 4):
             self.display.on_distance(distance)
         sent = self.display._http.post.call_args_list
-        self.assertEqual(len(sent), 2)
+        self.assertEqual(len(sent), 1)
         self.assertTrue(all(call.args[0].endswith('/playText') for call in sent))
-        self.assertEqual([call.kwargs['json']['soundText'] for call in sent], [PROMPTS[1]] * 2)
+        self.assertEqual(sent[0].kwargs['json']['soundText'].count(PROMPTS[1]), 3)
 
     def test_arrival_only_plays_during_an_accepted_detection(self):
         for phase in ('idle', 'booking', 'submitted'):
             with self.subTest(phase=phase):
                 self.sessions.snapshot.return_value = {'sessionId': 'inspection-1', 'phase': phase}
-                self.display.on_distance(9)
+                self.display.on_distance(4)
                 self.display._http.post.assert_not_called()
         self.sessions.snapshot.return_value = {'sessionId': 'inspection-1', 'phase': 'detecting'}
-        self.display.on_distance(9)
-        self.display.on_distance(8)
+        self.display.on_distance(5)
+        self.display.on_distance(4)
         self.assertEqual(self.display._http.post.call_count, 1)
         self.sessions.snapshot.return_value = {'sessionId': 'inspection-1', 'phase': 'submitted'}
         self.display.on_distance(7)
         self.assertEqual(self.display._http.post.call_count, 1)
         self.sessions.snapshot.return_value = {'sessionId': 'inspection-2', 'phase': 'detecting'}
-        self.display.on_distance(9)
+        self.display.on_distance(4)
         self.assertEqual(self.display._http.post.call_count, 2)
 
     def test_queued_arrival_is_discarded_after_the_flow_ends_or_changes(self):
         self.display._background = Mock()
-        self.display.on_distance(9)
+        self.display.on_distance(4)
         operation, session_id = self.display._background.call_args.args
         for session in ({'sessionId': 'inspection-1', 'phase': 'submitted'},
                         {'sessionId': 'inspection-2', 'phase': 'detecting'},
@@ -111,7 +111,7 @@ class DriverBoardTests(unittest.TestCase):
         self.display._http.post.side_effect = Timeout
         self.assertEqual(self.web.post(url, headers=self.headers, json={'id': 5}).status_code, 502)
 
-    def test_results_replace_qr_and_restore_default_after_ten_seconds(self):
+    def test_results_replace_qr_and_remain_after_ten_seconds(self):
         cases = [(None, 0, '检验合格，请通行')]
         cases.extend((int(row['code']), 1, '检验不合格，请缴费通行')
                      for row in self.reasons)
@@ -124,7 +124,7 @@ class DriverBoardTests(unittest.TestCase):
                 info = screen.kwargs['json']['info']
                 self.assertEqual(info['qrcode'], 'result-screenshot-base64')
                 self.assertEqual(info['picUrl'], '')
-                self.assertEqual(info['timeout'], 10)
+                self.assertEqual(info['timeout'], 86400)
                 self.assertEqual((info['line1'], info['line2']), (text, ''))
                 self.assertEqual(voice.kwargs['json'], {'soundText': text})
                 now.return_value = 109.99
@@ -132,8 +132,8 @@ class DriverBoardTests(unittest.TestCase):
                 self.assertEqual(self.display._http.post.call_count, 2)
                 now.return_value = 110
                 self.display.refresh()
-                self.assertEqual(self.display._http.post.call_args.kwargs['json']['info']['line1'], DEFAULT_LINES[0])
-                self.assertEqual(self.display._http.post.call_args.kwargs['json']['info']['qrcode'], self.display.qr_content)
+                self.assertEqual(self.display._http.post.call_count, 2)
+                self.assertEqual(screen.kwargs['json']['info']['qrcode'], 'result-screenshot-base64')
         self.display._http.post.reset_mock()
         self.display.after_submission(1, 'missing-code')
         self.assertEqual(self.display._http.post.call_count, 2)
@@ -319,7 +319,7 @@ class DriverBoardTests(unittest.TestCase):
             self.assertNotIn('display_result_image', db.addInspection.call_args.args[0])
         self.assertEqual(normalize_result_image(None), '')
 
-    def test_submitted_result_preempts_retake_then_restores_idle(self):
+    def test_submitted_result_preempts_retake_and_holds_until_next_acceptance(self):
         with patch('app.devices.driver_intake_display.time.monotonic') as now:
             now.return_value = 100
             self.display.request_retake('goods')
@@ -331,17 +331,18 @@ class DriverBoardTests(unittest.TestCase):
             self.assertEqual(self.display._http.post.call_count, 2)
             now.return_value = 115
             self.display.refresh()
-            info = self.display._http.post.call_args.kwargs['json']['info']
-            self.assertEqual(info['line1'], DEFAULT_LINES[0])
-            self.assertEqual(info['qrcode'], self.display.qr_content)
+            self.assertEqual(self.display._http.post.call_count, 2)
+            self.assertEqual(self.display._http.post.call_args_list[0].kwargs['json']['info']['qrcode'], 'result-image')
 
-    def test_refresh_loop_wakes_at_result_expiry(self):
+    def test_refresh_loop_remains_responsive_while_holding_result(self):
         self.display._stopped = Mock()
         self.display._stopped.is_set.side_effect = [False, True]
-        self.display._result_until = self.display._next_refresh = 110
+        self.display._holding_result = True
+        self.display._result_session_id = 'inspection-1'
+        self.display._next_refresh = 110
         with patch('app.devices.driver_intake_display.time.monotonic', return_value=109):
             self.display._run()
-        self.display._stopped.wait.assert_called_once_with(1)
+        self.display._stopped.wait.assert_called_once_with(2)
 
     def test_duplicate_submission_does_not_repeat_result_announcement(self):
         self.display.after_submission = Mock()
@@ -353,6 +354,36 @@ class DriverBoardTests(unittest.TestCase):
                                    json={'plate_number': 'TEST-BOARD', 'result_status': 0})
         self.assertTrue(result.json['data']['deduped'])
         self.display.after_submission.assert_not_called()
+
+    def test_result_roles_are_captured_before_submitted_notification_resets_session(self):
+        store = Mock(spec=['snapshot', 'mark_submitted', 'assert_current'])
+        state = {'sessionId': 'one', 'phase': 'detecting', 'booking': {'vehicle_type': 'large'}, 'draft': {}}
+        store.snapshot.side_effect = lambda: dict(state)
+        def mark(*args):
+            state['phase'] = 'submitted'
+            return dict(state)
+        store.mark_submitted.side_effect = mark
+        def notified(snapshot):
+            state.update(phase='idle', sessionId='reset', booking={})
+        display = DriverIntakeDisplay(store, [{'ip_address': '192.0.2.133', 'config': {'qrContent': 'qr'}},
+                                              {'ip_address': '192.0.2.134'}])
+        pending = []
+        display._background = lambda fn, *args: pending.append((fn, args))
+        display._post = Mock()
+        self.web.application.extensions['driver_intake_display'] = display
+        db = Mock(); db.findRecentDuplicateId.return_value = None; db.addInspection.return_value = 123
+        with patch('app.api.inspection.DBVehicle', return_value=db), \
+             patch('app.services.inspection_session.get_store', return_value=store), \
+             patch('app.db.user.DBUser', return_value=SimpleNamespace(getUserByUsername=lambda username: {})), \
+             patch('app.services.inspection_session.broadcast', side_effect=notified):
+            result = self.web.post('/api/inspection/submit', headers=self.headers,
+                                   json={'plate_number': 'TEST-BOARD', 'result_status': 0, 'inspection_session_id': 'one'})
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(len(pending), 1)
+        fn, args = pending[0]; fn(*args)
+        screens = [c for c in display._post.call_args_list if c.args[0].endswith('/display')]
+        self.assertEqual(len(screens), 1)
+        self.assertIn('.134:', screens[0].args[0])
 
     def post_call(self, action, call_id=None, headers=None):
         return self.web.post('/api/driver-intercom', headers=headers or self.headers,

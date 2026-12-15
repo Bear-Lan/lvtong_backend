@@ -42,9 +42,9 @@
     },
     {
       "id": "auto_capture_top",
-      "minDistance": 20.0,
-      "maxDistance": 22.5,
-      "description": "车顶拍照",
+      "minDistance": 0.001,
+      "maxDistance": 5.0,
+      "description": "车辆到达5米及以内时车顶拍照，每轮一次（0表示无目标，不触发）",
       "isActive": true,
       "deviceActions": {
         "camera_001": {"action": "capture", "params": {"category": "top"}}

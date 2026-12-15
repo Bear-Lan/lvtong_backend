@@ -437,12 +437,15 @@ def submit_inspection():
     if inspection_id > 0:
         print(f'[INSPECTION] 提交成功, id={inspection_id}, 字段数={len(body)}')
 
-        if session_store and session_id:
-            broadcast(session_store.mark_submitted(session_id, inspection_id))
+        submitted_snapshot = session_store.mark_submitted(session_id, inspection_id) if session_store and session_id else None
 
         display = current_app.extensions.get('driver_intake_display')
         if display:
             display.after_submission(body['result_status'], body.get('nopass_type'), display_result_image)
+
+        if submitted_snapshot is not None:
+            # 先固定结果对应的屏幕角色，再通知页面，避免页面复位抢先清掉车型。
+            broadcast(submitted_snapshot)
 
         return ok({'id': inspection_id}, '提交成功')
     else:

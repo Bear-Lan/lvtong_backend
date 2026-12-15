@@ -49,11 +49,11 @@ class CaptureLaneGuardTest(unittest.TestCase):
 
     def test_first_occupied_frame_immediately_blocks_top_photo_and_ui(self):
         with patch('app.services.device_action.execute_device_action') as actions:
-            self.scheduler.on_radar_data(20.5, object_count=1)
+            self.scheduler.on_radar_data(4.8, object_count=1)
             self.assertTrue(self.scheduler.capture_blocked)
             self.assertTrue(self.scheduler._lane_occupied_active)
             for _ in range(2):
-                self.scheduler.on_radar_data(20.5, object_count=1)
+                self.scheduler.on_radar_data(4.8, object_count=1)
         self.assertTrue(self.scheduler._lane_occupied_active)
         actions.assert_not_called()
         top = next(t for t in self.scheduler._distance_thresholds if t.id == 'auto_capture_top')
@@ -66,8 +66,8 @@ class CaptureLaneGuardTest(unittest.TestCase):
                 self.scheduler._try_release_after_accept(1, 27)
             actions.assert_not_called()
             self.scheduler._try_release_after_accept(1, 27)
-            self.scheduler.on_radar_data(21.5, object_count=1)
-            self.scheduler.on_radar_data(21.5, object_count=1)
+            self.scheduler.on_radar_data(5, object_count=1)
+            self.scheduler.on_radar_data(4.8, object_count=1)
             top = [c for c in actions.call_args_list if c.args == ('camera_001', 'capture', {'category': 'top'})]
             self.assertEqual(len(top), 1)
 
@@ -94,10 +94,10 @@ class CaptureLaneGuardTest(unittest.TestCase):
             self.scheduler.on_radar_data(8, object_count=1)
         actions.assert_not_called()
 
-    def test_normal_pass_after_gate_release_still_takes_top_below_21m(self):
+    def test_normal_pass_after_gate_release_takes_top_at_five_meters(self):
         self.scheduler._gate_released = True
         with patch('app.services.device_action.execute_device_action') as actions:
-            self.scheduler.on_radar_data(20.5, object_count=1)
+            self.scheduler.on_radar_data(5, object_count=1)
         self.assertFalse(self.scheduler.capture_blocked)
         actions.assert_called_once_with('camera_001', 'capture', {'category': 'top'})
 

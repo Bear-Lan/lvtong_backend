@@ -55,7 +55,7 @@ def defaults():
     scheduler = retire_legacy_distance_rules(json.loads((directory / 'scheduler_config.json').read_text(encoding='utf-8-sig')))
     scheduler['gateRelease']['requiredFrames'] = 5
     scheduler['tailCaptureOffsetMeters'] = 5.0
-    scheduler['lcdArrivalDistanceMeters'] = 10.0
+    scheduler['lcdArrivalDistanceMeters'] = 5.0
     items['scheduler.workflow'] = scheduler
     items['voice.announce'] = json.loads((directory / 'voice_announce.json').read_text(encoding='utf-8-sig'))
     items['voice.playbackDurationSec'] = 3.0

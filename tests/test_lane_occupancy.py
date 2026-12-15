@@ -82,7 +82,7 @@ class LaneOccupancyTest(unittest.TestCase):
         self.scheduler.on_plc_status({'lightScreenStatus':True})
         self.scheduler.on_plc_status({'lightScreenStatus':False})
         for distance in (8.9,8,7.1,6,4):self.scheduler._process_distance_update(distance)
-        self.actions.assert_not_called()
+        self.actions.assert_called_once_with('camera_001', 'capture', {'category': 'top'})
         self.assertTrue(self.scheduler._is_detection)
         self.assertTrue(self.scheduler.is_running)
         self.assertEqual(self.scheduler._tail_anchor_x,19.24)

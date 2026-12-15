@@ -52,13 +52,14 @@ class PresentationTests(unittest.TestCase):
         self.snapshot = {'phase': 'idle', 'booking': {}, 'draft': {}}
         op, args = pending.pop()
         op(*args)
-        self.assertEqual(len(self.display._post.call_args_list), 2)
-        for call in self.display._post.call_args_list:
-            self.assertIn('.134:', call.args[0])
+        self.assertEqual(len(self.display._post.call_args_list), 3)
+        self.assertIn('.134:', self.display._post.call_args_list[0].args[0])
+        self.assertCountEqual([c.args[0] for c in self.display._post.call_args_list[1:]],
+            ['http://192.0.2.133:7788/playText', 'http://192.0.2.134:7788/playText'])
         self.assertEqual(self.display._post.call_args_list[0].args[1]['info']['qrcode'], 'result-image')
         self.display._post.reset_mock()
         self.display.refresh()
-        self.display._post.assert_not_called()  # Reset cannot overwrite the 10-second result.
+        self.display._post.assert_not_called()  # Reset cannot overwrite the held result.
 
     def test_new_session_drops_old_photos_and_idle_restores_qr(self):
         with patch('app.devices.driver_intake_display.lcd_image', return_value='image'):

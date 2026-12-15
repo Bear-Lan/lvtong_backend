@@ -105,7 +105,7 @@ FIELD_DESCRIPTIONS = {
         'gateRelease.requiredFrames': '净空条件连续满足的雷达帧数；任一近距、无效或明确侵入帧清零重新累计，不是秒数。',
         'gateRelease.description': '净空规则的中文备注，仅说明用途，不参与判断。',
         'tailCaptureOffsetMeters': '光幕下降沿记录距离x后，雷达距离小于x减此值时触发车尾拍照，单位米。',
-        'lcdArrivalDistanceMeters': '仅受理后的检测流程中，车辆距离小于此值时触发 LCD 到车播报，默认10米。',
+        'lcdArrivalDistanceMeters': '仅受理后的检测流程中，车辆有效距离小于等于此值时触发LCD到车播报；默认5米，每轮一条请求内播三遍，0表示无目标不触发。',
         'thresholds': '距离区间触发规则数组；受理放行后处理，每条规则每轮执行一次，可有重叠区间。',
         'thresholds[].id': '规则唯一标识，程序用它识别落杆、拍照、拉图等特定行为；不要改名或重复。',
         'thresholds[].minDistance': '触发区间下限，单位米，包含边界。',

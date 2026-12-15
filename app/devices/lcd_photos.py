@@ -5,8 +5,8 @@ from urllib.parse import unquote, urlsplit
 
 
 PHOTO_NAMES = {'head': '车头照片', 'tail': '车尾照片', 'top': '车顶照片',
-               'body:1': '车身照片', 'transparent:1': '200kV透视图',
-               'transparent:2': '160kV透视图', 'transparent:3': '拼接透视图',
+               'body:1': '车身照片', 'transparent:1': '透视影像',
+               'transparent:2': '透视影像', 'transparent:3': '透视影像',
                'geometry:3d': '三维长宽高截图', 'geometry:top': '三维俯视图',
                'geometry:side': '三维侧视图'}
 
@@ -31,7 +31,12 @@ def put_completed_photo(document, key, reference):
 def inspection_photos(snapshot):
     # Do not fall back to progressive panel images, including old sessions from
     # before this version: the existence of a frame does not prove completion.
-    return [(item['name'], item['url']) for item in snapshot.get('lcdPhotos', [])
+    return [(name, url) for _, name, url in inspection_photo_entries(snapshot)]
+
+
+def inspection_photo_entries(snapshot):
+    """Stable category IDs remain distinct even when several photos share a label."""
+    return [(item['key'], PHOTO_NAMES[item['key']], item['url']) for item in snapshot.get('lcdPhotos', [])
             if item.get('key') in PHOTO_NAMES and isinstance(item.get('url'), str) and item['url']]
 
 
