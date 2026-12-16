@@ -168,11 +168,16 @@ class InspectionSessionStore:
             if path[1] not in ('truck', 'license', 'load') or not isinstance(value, dict):
                 raise ValueError('AI来源上下文无效')
             allowed = {'source', 'plateSource', 'stitchedSource', 'inputSource', 'hangSource', 'inputHangSource',
-                       'ocrSource', 'hangOcrSource', 'container', 'wheelCount', 'baseRevision', 'ocrDone'}
+                       'ocrSource', 'hangOcrSource', 'container', 'strategy', 'wheelCount', 'baseRevision', 'ocrDone'}
             if set(value) - allowed:
                 raise ValueError('AI来源字段无效')
             result = {}
             for key, entry in value.items():
+                if key == 'strategy':
+                    if path[1] != 'load' or entry not in ('scheme1_box', 'scheme2_other'):
+                        raise ValueError('满载率策略无效')
+                    result[key] = entry
+                    continue
                 if key == 'ocrDone':
                     if type(entry) is not bool: raise ValueError('OCR状态无效')
                     result[key] = entry
@@ -264,11 +269,29 @@ class InspectionSessionStore:
             load_draft = {**doc['draft'], 'form': dict(doc['draft'].get('form', {})),
                           'panelImages': dict(doc['draft'].get('panelImages', {}))}
             for path, _, value, change in prepared:
-                if change.get('origin') != 'ai' and path in (['form', 'containerType'], ['panelImages', 'transparent']):
+                if (path in (['form', 'containerType'], ['panelImages', 'transparent'])
+                        and (change.get('origin') != 'ai' or ai_change_allowed(doc, change, contexts))):
                     load_draft[path[0]][path[1]] = value
             load_doc = {**doc, 'draft': load_draft}
+            load_strategy = None
+            load_context = contexts.get('load') or doc['draft'].get('aiContext', {}).get('load', {})
+            if ('strategy' in load_context
+                    and any(c.get('origin') == 'ai' and c.get('aiGroup') == 'load' for _, _, _, c in prepared)):
+                # 按服务器字典校验当前策略；同策略换类型不丢弃结果，异策略迟到结果不回填。
+                code = load_draft['form'].get('containerType', '')
+                name = ''
+                if code:
+                    from app.db.dictionary import DBDictionary
+                    try:
+                        name = next((r['type_name'] for r in DBDictionary().getAllContainerTypes()
+                                     if str(r['type_code']) == str(code)), '')
+                    except Exception:
+                        name = None
+                if name is not None:
+                    from app.services.mask_loading_rate import is_box_container
+                    load_strategy = 'scheme1_box' if is_box_container(name) else 'scheme2_other'
             prepared = [(p, k, v, c) for p, k, v, c in prepared
-                        if c.get('origin') != 'ai' or ai_change_allowed(load_doc if c.get('aiGroup') == 'load' else doc, c, contexts)]
+                        if c.get('origin') != 'ai' or ai_change_allowed(load_doc if c.get('aiGroup') == 'load' else doc, c, contexts, load_strategy)]
             self._touch(doc, actor)
             if client_id:
                 doc['activeClientId'] = client_id

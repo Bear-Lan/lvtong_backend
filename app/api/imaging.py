@@ -127,7 +127,7 @@ def compute_load_rate():
 def ai_load_rate():
     """AI 掩码装载率（对齐绿通 AI 智能体 truck_xray_box）
 
-    前提：透视拼接图 + 已选货箱类型。
+    前提：已采集完成的透视图；货箱类型缺省先按普通货车计算。
     - 厢式货车 → 方案1（中80% + 底20%）
     - 其他 → 方案2（中20% + 底80%）
 
@@ -171,7 +171,7 @@ def ai_load_rate():
             pass
 
     if not container_name and not container_code:
-        return fail(400, '请先选择货箱类型')
+        container_name = '普通货车'
     if not container_name:
         container_name = str(container_code)
     if not image_bytes:

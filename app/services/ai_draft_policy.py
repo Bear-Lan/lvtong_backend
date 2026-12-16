@@ -3,7 +3,7 @@ MANUAL_FIELDS = {'plate', 'truckType', 'containerType', 'loadRate'}
 GROUP_FIELDS = {'truck': {'truckType', 'containerType'}, 'license': {'plate'}, 'load': {'loadRate'}}
 
 
-def ai_change_allowed(doc, change, incoming_context):
+def ai_change_allowed(doc, change, incoming_context, load_strategy=None):
     group, path = change.get('aiGroup'), change['path']
     if len(path) != 2:
         return False
@@ -27,8 +27,12 @@ def ai_change_allowed(doc, change, incoming_context):
             source = images.get('3') or images.get('1') or ''
             if not source or context.get('source') != source:
                 return False
-        if group == 'load' and context.get('container') != draft.get('form', {}).get('containerType', ''):
-            return False
+        if group == 'load':
+            if 'strategy' in context:
+                if context['strategy'] != load_strategy:
+                    return False
+            elif context.get('container') != draft.get('form', {}).get('containerType', ''):
+                return False
         if group == 'license':
             for key, before, after in (('license', 'inputSource', 'source'), ('licenseGc', 'inputHangSource', 'hangSource')):
                 current = draft.get('licensePaths', {}).get(key, '')

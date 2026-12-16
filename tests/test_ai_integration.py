@@ -60,13 +60,16 @@ class AIIntegrationTests(unittest.TestCase):
         _, encoded = cv2.imencode('.png', mask)
         payload = {'code': 1, 'mask_image': {'base64': base64.b64encode(encoded).decode()}}
         with patch.object(ai_client, 'request_json', return_value=payload) as upstream:
-            for name, rate in [('厢式货车', 80), ('其他货车', 20)]:
+            for name, rate in [('厢式货车', 80), ('其他货车', 20), ('', 20)]:
                 response = self.client.post('/api/imaging/ai-load-rate', headers=self.headers,
                     data={'image': (io.BytesIO(self.image), 'xray.png'), 'container_type_name': name})
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.json['data']['load_rate_pct'], rate)
                 self.assertEqual(upstream.call_args.kwargs['data']['return_mask'], '1')
                 self.assertEqual(upstream.call_args.kwargs['data']['task'], 'truck_xray_box')
+                if not name:
+                    self.assertEqual(response.json['data']['container_type_name'], '普通货车')
+                    self.assertEqual(response.json['data']['scheme'], 'scheme2_other')
         for bad in ({'code': 1, 'data': []}, {'code': 1, 'mask_image': {'base64': 'invalid'}}):
             with patch.object(ai_client, 'request_json', return_value=bad):
                 response = self.client.post('/api/imaging/ai-load-rate', headers=self.headers,

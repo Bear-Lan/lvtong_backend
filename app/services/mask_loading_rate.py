@@ -143,8 +143,7 @@ def compute_ai_load_rate(
     filename: str = 'xray.jpg',
 ) -> dict[str, Any]:
     """端到端：AI mask → 分区加权 → 按货箱类型选方案。"""
-    if not (container_type_name or '').strip():
-        raise ValueError('缺少货箱类型')
+    container_type_name = (container_type_name or '').strip() or '普通货车'
     if not image_bytes:
         raise ValueError('缺少透视图')
 

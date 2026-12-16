@@ -172,6 +172,64 @@ class InspectionSessionTests(unittest.TestCase):
             + ai_changes('/api/images/latest.png', '4.3', combined_stale['revision'], '49'))
         self.assertEqual(combined_fresh['draft']['form']['loadRate'], '49')
 
+    def test_load_strategy_default_same_strategy_switch_and_stale_results(self):
+        def ai_changes(source, container, strategy, base, rate):
+            values = [(['aiContext', 'load'], {'source': source, 'container': container, 'strategy': strategy, 'baseRevision': base}),
+                      (['form', 'loadRate'], rate), (['aiMarks', 'loadRate'], rate)]
+            return [dict(path=p, value=v, origin='ai', aiGroup='load', aiBaseRevision=base) for p, v in values]
+        source = '/api/images/xray.png'
+        start = self.change([{'path': ['panelImages', 'transparent'], 'value': {'1': source}}])
+        default = self.change(ai_changes(source, '', 'scheme2_other', start['revision'], '20'))
+        self.assertEqual(default['draft']['form']['loadRate'], '20')
+        self.assertFalse(default['draft']['form'].get('containerType'))
+        fields_only = [dict(path=p, value='22', origin='ai', aiGroup='load', aiBaseRevision=default['revision'])
+                       for p in (['form', 'loadRate'], ['aiMarks', 'loadRate'])]
+        self.assertEqual(self.change(fields_only)['draft']['form']['loadRate'], '22')
+        rows = [{'type_code': 'other1', 'type_name': '栏板货车'}, {'type_code': 'other2', 'type_name': '平板货车'},
+                {'type_code': 'box1', 'type_name': '厢式货车'}, {'type_code': 'box2', 'type_name': '厢式冷藏车'}]
+        with patch('app.db.dictionary.DBDictionary.getAllContainerTypes', return_value=rows):
+            self.change([{'path': ['form', 'containerType'], 'value': 'other2'}])
+            same = self.change(ai_changes(source, 'other1', 'scheme2_other', self.store.snapshot()['revision'], '21'))
+            self.assertEqual(same['draft']['form']['loadRate'], '21')
+            box = self.change([{'path': ['form', 'containerType'], 'value': 'box1'}])
+            stale = self.change(ai_changes(source, 'other2', 'scheme2_other', same['revision'], '99'))
+            self.assertEqual(stale['draft']['form']['loadRate'], '21')
+            fresh = self.change(ai_changes(source, 'box1', 'scheme1_box', box['revision'], '80'))
+            self.assertEqual(fresh['draft']['form']['loadRate'], '80')
+            self.change([{'path': ['form', 'containerType'], 'value': 'box2'}])
+            same_box = self.change(ai_changes(source, 'box1', 'scheme1_box', fresh['revision'], '81'))
+            self.assertEqual(same_box['draft']['form']['loadRate'], '81')
+            manual = self.change([{'path': ['form', 'loadRate'], 'value': '66'}])
+            blocked = self.change(ai_changes(source, 'box2', 'scheme1_box', manual['revision'], '90'))
+            self.assertEqual(blocked['draft']['form']['loadRate'], '66')
+
+    def test_same_batch_ai_container_and_load_strategy_are_validated_together(self):
+        source, body = '/api/images/xray.png', '/api/images/body.png'
+        start = self.change([{'path': ['panelImages', 'transparent'], 'value': {'1': source}},
+                             {'path': ['panelImages', 'body'], 'value': {'1': body}}])
+        values = [('aiContext', 'truck', {'source': body, 'baseRevision': start['revision']}),
+                  ('form', 'containerType', 'box'), ('aiMarks', 'containerType', 'box'),
+                  ('aiContext', 'load', {'source': source, 'container': 'box', 'strategy': 'scheme1_box', 'baseRevision': start['revision']}),
+                  ('form', 'loadRate', '80'), ('aiMarks', 'loadRate', '80')]
+        with patch('app.db.dictionary.DBDictionary.getAllContainerTypes', return_value=[{'type_code': 'box', 'type_name': '厢式货车'}]):
+            result = self.change([{'path': [root, key], 'value': value, 'origin': 'ai',
+                'aiGroup': 'truck' if key in ('truck', 'containerType') else 'load', 'aiBaseRevision': start['revision']}
+                for root, key, value in values])
+        self.assertEqual(result['draft']['form']['containerType'], 'box')
+        self.assertEqual(result['draft']['form']['loadRate'], '80')
+
+    def test_load_strategy_unknown_dictionary_and_invalid_strategy_do_not_fill(self):
+        source = '/api/images/xray.png'
+        start = self.change([{'path': ['panelImages', 'transparent'], 'value': {'1': source}},
+                             {'path': ['form', 'containerType'], 'value': 'box'}])
+        context = {'source': source, 'container': 'box', 'strategy': 'scheme1_box', 'baseRevision': start['revision']}
+        with patch('app.db.dictionary.DBDictionary.getAllContainerTypes', side_effect=RuntimeError('offline')):
+            result = self.change([{'path': ['aiContext', 'load'], 'value': context, 'origin': 'ai',
+                                  'aiGroup': 'load', 'aiBaseRevision': start['revision']}])
+        self.assertNotIn('load', result['draft'].get('aiContext', {}))
+        with self.assertRaises(ValueError):
+            self.change([{'path': ['aiContext', 'load'], 'value': {**context, 'strategy': 'made-up'}}])
+
     def test_manual_photos_survive_delayed_auto_events_refresh_and_clear_on_next_vehicle(self):
         self.store.record('booking_accepted', {})
         for kind in ('head', 'tail', 'top', 'goods', 'evidence', 'license'):
