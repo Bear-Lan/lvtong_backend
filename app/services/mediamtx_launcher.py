@@ -4,7 +4,7 @@
 - paths.cam2 ← HEAD_VIDEO_DEVICE_ID（默认 cam_head / 102）→ Pad 主页面/车头采集
 - paths.cam3 ← SAFE_VIDEO_DEVICE_ID（默认 cam_safe）→ 周界左（预览子码流）
 - paths.cam4 ← TALK_VIDEO_DEVICE_ID（默认 cam_booking / 101）→ 预约 / 可视对讲
-- paths.cam5 ← PTZ_VIDEO_DEVICE_ID（默认 cam_ptz / 104）→ Pad 球机预览
+- paths.cam5 ← PTZ_VIDEO_DEVICE_ID（默认 cam_ptz / 104）→ Pad 球机第三码流预览
 - paths.cam6 ← ROAD_VIDEO_DEVICE_ID（默认 cam_road / 107）→ Pad 车顶采集
 - paths.cam7 ← SAFE_RIGHT_VIDEO_DEVICE_ID（默认 cam_safe_right）→ 周界右
 """
@@ -99,7 +99,7 @@ def build_hik_rtsp_from_device(row: dict, *, stream_type: int = 1) -> str:
     user = quote((row.get('username') or 'admin').strip(), safe='')
     pwd = quote((row.get('password') or ''), safe='')
     st = int(stream_type)
-    if st not in (1, 2):
+    if st not in (1, 2, 3):
         st = 1
     channel_num = rtsp_channel(row, st)
     return f'rtsp://{user}:{pwd}@{ip}:554/Streaming/Channels/{channel_num}'
@@ -136,8 +136,12 @@ def _sync_path_from_device_id(path_name: str, device_id: str) -> str | None:
         print(f'[MediaMTX] devices.device_id={device_id} 不存在，跳过 {path_name} 同步')
         return None
 
-    # 周界左（现场105）与其余五路预览固定子码流；周界右保留原码流设置。
-    stream_type = _stream_type() if path_name == 'cam7' else 2
+    # 球机预览使用第三码流，周界右沿用配置，其余预览使用子码流。
+    stream_type = 2
+    if path_name == 'cam5':
+        stream_type = 3
+    elif path_name == 'cam7':
+        stream_type = _stream_type()
     rtsp = build_hik_rtsp_from_device(row, stream_type=stream_type)
     if not _write_path_source(path_name, rtsp):
         return None
@@ -145,7 +149,7 @@ def _sync_path_from_device_id(path_name: str, device_id: str) -> str | None:
     ip = row.get('ip_address')
     print(
         f'[MediaMTX] 已从 DB 同步 RTSP: path={path_name} '
-        f'device_id={device_id} ip={ip} WHEP=/mtx/{path_name}/whep'
+        f'device_id={device_id} ip={ip} stream_type={stream_type} WHEP=/mtx/{path_name}/whep'
     )
     return rtsp
 
@@ -175,7 +179,7 @@ def sync_cam4_source_from_db(device_id: str | None = None) -> str | None:
 
 
 def sync_cam5_source_from_db(device_id: str | None = None) -> str | None:
-    """Pad 球机：device_id → paths.cam5.source（默认 cam_ptz）。"""
+    """Pad 球机：device_id → paths.cam5.source（默认 cam_ptz），预览固定第三码流。"""
     did = (device_id or os.environ.get('PTZ_VIDEO_DEVICE_ID') or _DEFAULT_PTZ_DEVICE_ID).strip()
     return _sync_path_from_device_id('cam5', did)
 

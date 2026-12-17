@@ -31,15 +31,44 @@ class CameraStreamSplitTest(unittest.TestCase):
         with patch.dict('os.environ', {'HIK_RTSP_CHANNEL': '202'}):
             self.assertEqual(capture._resolve_rtsp_channel({}), 201)
 
-    def test_all_six_preview_paths_use_substream_even_with_legacy_main_setting(self):
+    def test_ptz_preview_uses_third_stream_and_other_paths_keep_their_stream(self):
         with patch.object(mtx, '_load_device_by_device_id', return_value={'ip_address': 'test.invalid'}), \
              patch.object(mtx, '_write_path_source', return_value=True) as write, \
              patch.dict('os.environ', {'LIVE_VIDEO_STREAM_TYPE': '1'}):
             for n in (1, 2, 3, 4, 5, 6):
                 mtx._sync_path_from_device_id(f'cam{n}', 'test')
-                self.assertTrue(write.call_args.args[1].endswith('/102'))
+                expected_channel = 103 if n == 5 else 102
+                self.assertTrue(write.call_args.args[1].endswith(f'/{expected_channel}'))
             mtx._sync_path_from_device_id('cam7', 'test')
             self.assertTrue(write.call_args.args[1].endswith('/101'))
+
+    def test_third_stream_preserves_video_channel_and_mainstream_photo(self):
+        configs = [({}, 1), ({'channelId': 3}, 3), ({'rtsp_channel': 202}, 2),
+                   ({'rtspChannel': '301'}, 3), ('{"channelId": 4}', 4)]
+        for config, channel in configs:
+            with self.subTest(config=config):
+                row = {'ip_address': 'test.invalid', 'config': config}
+                self.assertTrue(mtx.build_hik_rtsp_from_device(row, stream_type=3)
+                                .endswith(f'/{channel * 100 + 3}'))
+                self.assertEqual(capture._resolve_rtsp_channel(row), channel * 100 + 1)
+
+    def test_ptz_third_stream_reaches_generated_runtime_config(self):
+        base = {'paths': {f'cam{i}': {'source': f'rtsp://camera{i}.invalid/Streaming/Channels/102'}
+                          for i in range(1, 8)}}
+        row = {'ip_address': 'ptz.invalid', 'config': {'rtsp_channel': 201}}
+        with tempfile.TemporaryDirectory() as dirname:
+            config = Path(dirname) / 'mediamtx.yml'
+            config.write_text(yaml.safe_dump(base), encoding='utf8')
+            with patch.object(mtx, '_cfg_path', return_value=config), \
+                 patch.object(mtx, '_load_device_by_device_id', return_value=row):
+                mtx.sync_cam5_source_from_db()
+            after = yaml.safe_load(config.read_text(encoding='utf8'))
+        expected = build_transcode_config(base, 'ffmpeg', 'libx264')
+        actual = build_transcode_config(after, 'ffmpeg', 'libx264')
+        source = actual['paths']['cam5_input']['source']
+        self.assertTrue(source.endswith('/203'))
+        expected['paths']['cam5_input']['source'] = source
+        self.assertEqual(actual, expected)
 
     def test_perimeter_left_substream_preserves_video_channel_and_photo_mainstream(self):
         row = {'ip_address': 'test.invalid', 'config': {'rtsp_channel': 301}}
